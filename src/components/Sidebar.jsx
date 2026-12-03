@@ -29,13 +29,6 @@ const GlobeIcon = ({ size = 24 }) => (
   </svg>
 );
 
-// History Icon
-const HistoryIcon = ({ size = 24 }) => (
-  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-    <path d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
-  </svg>
-);
-
 const MusicIcon = ({ size = 24 }) => (
   <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
     <path d="M9 18V5l12-2v13" />
@@ -44,31 +37,39 @@ const MusicIcon = ({ size = 24 }) => (
   </svg>
 );
 
-const Sidebar = ({ activeNav, setActiveNav }) => {
+const Sidebar = ({ activeNav, setActiveNav, collapsed = false, onToggleCollapse }) => {
   const handleNavClick = (nav) => {
     setActiveNav(nav);
   };
   const navItems = [
     { id: "home", label: "Home", icon: HomeIcon },
-    { id: "new-releases", label: "New Releases", icon: PlusIcon },
-    { id: "top-charts", label: "Top Charts", icon: GlobeIcon },
-    { id: "liked", label: "Liked Songs", icon: HeartIcon },
-    { id: "history", label: "History", icon: HistoryIcon },
-    { id: "free-music", label: "Free Catalog", icon: MusicIcon },
+    { id: "latest", label: "Latest", icon: PlusIcon },
+    { id: "albums", label: "Albums", icon: MusicIcon },
+    { id: "musicians", label: "Musicians", icon: GlobeIcon },
+    { id: "library", label: "Library", icon: HeartIcon },
   ];
 
   return (
-    <div className="sidebar">
+    <div className={`sidebar ${collapsed ? "is-collapsed" : ""}`}>
       <div className="logo-container">
-        <h2 onClick={() => handleNavClick("home")} style={{ cursor: "pointer" }}>NishuPlayer</h2>
+        <h2 onClick={() => handleNavClick("home")} style={{ cursor: "pointer" }} title="NishuPlayer">{collapsed ? "N" : "NishuPlayer"}</h2>
+        <button
+          type="button"
+          className="rail-collapse-button"
+          onClick={onToggleCollapse}
+          aria-label={collapsed ? "Expand navigation" : "Collapse navigation"}
+          title={collapsed ? "Expand navigation" : "Collapse navigation"}
+        >
+          {collapsed ? "›" : "‹"}
+        </button>
       </div>
       <div className="nav-section">
-        <h3 className="nav-section-title">Your Music</h3>
+        <h3 className="nav-section-title">{collapsed ? "" : "Discover"}</h3>
         <ul>
           {navItems.map(({ id, label, icon: Icon }) => (
             <li
               key={id}
-              className={`nav-item ${activeNav === id ? "active" : ""}`}
+              className={`nav-item ${activeNav === id || (id === "library" && activeNav === "liked") ? "active" : ""}`}
               onClick={() => handleNavClick(id)}
               role="button"
               tabIndex={0}

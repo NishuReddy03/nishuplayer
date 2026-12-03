@@ -1,6 +1,7 @@
 import React from "react";
 import { useMusicStoreWithActions } from "../store";
 import { searchSongs } from "../api";
+import { AlbumShelf, CoverImage, MusicianShelf } from "./BrowseViews.jsx";
 
 // Search Icon
 const SearchIcon = ({ size = 24 }) => (
@@ -17,9 +18,9 @@ const PlayIcon = ({ size = 24 }) => (
   </svg>
 );
 
-const SearchArea = ({ searchQuery }) => {
+const SearchArea = ({ searchQuery, onOpenAlbum, onOpenMusician }) => {
   const { playSong } = useMusicStoreWithActions();
-  const [songs, setSongs] = React.useState([]);
+  const [results, setResults] = React.useState({ tracks: [], albums: [], musicians: [] });
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState("");
   const [loadingMore, setLoadingMore] = React.useState(false);
@@ -27,36 +28,42 @@ const SearchArea = ({ searchQuery }) => {
   // Search for songs when query changes
   React.useEffect(() => {
     if (!searchQuery.trim()) {
-      setSongs([]);
+      setResults({ tracks: [], albums: [], musicians: [] });
       return;
     }
 
+    let active = true;
     const searchTimeout = setTimeout(async () => {
       setLoading(true);
       setError("");
 
       try {
-        const results = await searchSongs(searchQuery, 0);
-        setSongs(results);
+        const searchResults = await searchSongs(searchQuery, 0);
+        if (active) setResults(searchResults);
       } catch (err) {
-        setError("Failed to fetch songs. Please try again later.");
-        console.error("Search error:", err);
+        if (active) {
+          setError("Failed to fetch songs. Please try again later.");
+          console.error("Search error:", err);
+        }
       } finally {
-        setLoading(false);
+        if (active) setLoading(false);
       }
     }, 600); // Debounce search
 
-    return () => clearTimeout(searchTimeout);
+    return () => {
+      active = false;
+      clearTimeout(searchTimeout);
+    };
   }, [searchQuery]);
 
   const handleLoadMore = async () => {
     if (loadingMore) return;
     setLoadingMore(true);
     try {
-      const nextPage = Math.floor(songs.length / 20);
-      const moreSongs = await searchSongs(searchQuery, nextPage);
-      if (moreSongs.length > 0) {
-        setSongs((prev) => [...prev, ...moreSongs]);
+      const nextPage = Math.floor(results.tracks.length / 20);
+      const moreResults = await searchSongs(searchQuery, nextPage);
+      if (moreResults.tracks.length > 0) {
+        setResults((previous) => ({ ...previous, tracks: [...previous.tracks, ...moreResults.tracks] }));
       }
     } catch (err) {
       console.error("Load more error:", err);
@@ -66,7 +73,7 @@ const SearchArea = ({ searchQuery }) => {
   };
 
   const handlePlaySong = (song) => {
-    playSong(song, songs);
+    playSong(song, results.tracks);
   };
 
   // Home view
@@ -100,23 +107,23 @@ const SearchArea = ({ searchQuery }) => {
 
         {loading && <div className="loading-spinner">Searching open-music providers...</div>}
         {error && <div className="error-message">{error}</div>}
-        {!loading && !error && songs.length === 0 && searchQuery.length > 2 && (
+        {!loading && !error && !results.tracks.length && !results.albums.length && !results.musicians.length && searchQuery.length > 2 && (
           <div className="empty-message">No results found for "{searchQuery}"</div>
         )}
 
         <div className="songs-grid">
-          {songs.map((song) => (
+          {results.tracks.map((song) => (
             <div
               key={song.id}
               className="song-card"
-              onClick={() => handlePlaySong(song)}
             >
               <div className="song-image-container">
-                <img src={song.image} alt={song.title} className="song-image" />
+                <CoverImage src={song.image} alt={song.title} className="song-image" />
                 <button
                   className="card-play-btn"
+                  type="button"
+                  aria-label={`Play ${song.title}`}
                   onClick={(e) => {
-                    e.stopPropagation();
                     handlePlaySong(song);
                   }}
                 >
@@ -124,8 +131,9 @@ const SearchArea = ({ searchQuery }) => {
                 </button>
               </div>
               <div className="song-info-card">
-                <h3 className="song-title-card text-ellipsis">{song.title}</h3>
-                <p className="song-artist-card text-ellipsis">{song.artist}</p>
+                <button type="button" className="entity-title-link song-title-card text-ellipsis" onClick={() => handlePlaySong(song)}>{song.title}</button>
+                <button type="button" className="song-artist-card text-ellipsis entity-subtitle-link" onClick={() => onOpenMusician({ id: song.artistId, name: song.artist, source: song.source })}>{song.artist}</button>
+                {song.albumId && <button type="button" className="entity-subtitle-link text-ellipsis" onClick={() => onOpenAlbum({ id: song.albumId, title: song.album, artist: song.artist, artistId: song.artistId, image: song.image, source: song.source })}>{song.album}</button>}
                 <span className="song-source-badge">
                   {song.source || (song.id?.startsWith("jam-") ? "Jamendo" : "Open Audio")}
                 </span>
@@ -134,7 +142,10 @@ const SearchArea = ({ searchQuery }) => {
           ))}
         </div>
 
-        {songs.length > 0 && (
+        {results.albums.length > 0 && <AlbumShelf albums={results.albums} onOpenAlbum={onOpenAlbum} onOpenMusician={onOpenMusician} title="Albums" />}
+        {results.musicians.length > 0 && <MusicianShelf musicians={results.musicians} onOpenMusician={onOpenMusician} title="Musicians" />}
+
+        {results.tracks.length > 0 && (
           <div className="load-more-container" style={{ textAlign: "center", marginTop: "2rem", paddingBottom: "2rem" }}>
             <button
               className="load-more-btn"

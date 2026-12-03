@@ -3,6 +3,13 @@ import Sidebar from "./components/Sidebar.jsx";
 import Topbar from "./components/Topbar.jsx";
 import SearchArea from "./components/SearchArea.jsx";
 import PlayerBar from "./components/PlayerBar.jsx";
+import {
+  AlbumDetailModal,
+  AlbumShelf,
+  CoverImage,
+  MusicianDetailModal,
+  MusicianShelf,
+} from "./components/BrowseViews.jsx";
 import { useMusicStoreWithActions } from "./store";
 import { useAudio } from "./hooks/useAudio.js";
 import { getFeedDateKey } from "./api.js";
@@ -29,9 +36,14 @@ const App = () => {
   const [searchQuery, setSearchQuery] = React.useState("");
   const [activeFilter, setActiveFilter] = React.useState("All");
   const [isTastePickerOpen, setIsTastePickerOpen] = React.useState(false);
+  const [selectedAlbum, setSelectedAlbum] = React.useState(null);
+  const [selectedMusician, setSelectedMusician] = React.useState(null);
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = React.useState(false);
+  const [ambientRgb, setAmbientRgb] = React.useState("29, 185, 84");
   const [feedRefreshKey, setFeedRefreshKey] = React.useState(0);
   const feedDateRef = React.useRef(localStorage.getItem("nishu_feed_date"));
   const hiddenAtRef = React.useRef(null);
+  const failedTrackIdsRef = React.useRef(new Set());
 
   const refreshHomeFeed = React.useCallback(() => {
     const dateKey = getFeedDateKey();
@@ -65,8 +77,14 @@ const App = () => {
     history,
     trendingSongs,
     newReleases,
+    latestReleases,
+    featuredAlbums,
+    featuredMusicians,
     isTrendingLoading,
     isNewReleasesLoading,
+    isLatestReleasesLoading,
+    isAlbumsLoading,
+    isMusiciansLoading,
     madeForYouSongs,
     becauseYouListenedSongs,
     isMadeForYouLoading,
@@ -77,11 +95,15 @@ const App = () => {
     freeMusicSongs,
     activeLanguage,
     playNext,
+    skipFailedTrack,
     setProgress,
     setVolume,
     playSong,
     fetchTrending,
     fetchNewReleases,
+    fetchLatestReleases,
+    fetchFeaturedAlbums,
+    fetchFeaturedMusicians,
     fetchPersonalizedFeeds,
     fetchFreeMusic,
     setLanguage,
@@ -107,6 +129,71 @@ const App = () => {
     setEqBand,
     setEqPreset,
   } = useAudio();
+
+  React.useEffect(() => {
+    const root = document.documentElement;
+    const fallback = "29, 185, 84";
+    const image = new Image();
+    let active = true;
+    let animationFrame = 0;
+    const applyColor = (rgb) => {
+      if (!active) return;
+      const start = getComputedStyle(root).getPropertyValue("--ambient-rgb").split(",").map(Number);
+      const end = rgb.split(",").map(Number);
+      const startedAt = performance.now();
+      const animate = (now) => {
+        if (!active) return;
+        const progress = Math.min(1, (now - startedAt) / 650);
+        const eased = 1 - ((1 - progress) ** 3);
+        const color = start.map((channel, index) => Math.round(channel + ((end[index] || 0) - channel) * eased));
+        root.style.setProperty("--ambient-rgb", color.join(", "));
+        if (progress < 1) animationFrame = requestAnimationFrame(animate);
+        else setAmbientRgb(rgb);
+      };
+      animationFrame = requestAnimationFrame(animate);
+    };
+    image.crossOrigin = "anonymous";
+    image.onload = () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 24;
+      canvas.height = 24;
+      const context = canvas.getContext("2d", { willReadFrequently: true });
+      if (!context) {
+        applyColor(fallback);
+        return;
+      }
+      try {
+        context.drawImage(image, 0, 0, canvas.width, canvas.height);
+        const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+        let bestColor = null;
+        let bestScore = -1;
+        for (let index = 0; index < pixels.length; index += 4) {
+          const [red, green, blue, alpha] = pixels.slice(index, index + 4);
+          if (alpha < 180) continue;
+          const high = Math.max(red, green, blue);
+          const low = Math.min(red, green, blue);
+          const saturation = high ? (high - low) / high : 0;
+          const brightness = (red + green + blue) / 3;
+          if (brightness < 45 || brightness > 235) continue;
+          const score = saturation * (1 - Math.abs(brightness - 145) / 220);
+          if (score > bestScore) {
+            bestScore = score;
+            bestColor = `${red}, ${green}, ${blue}`;
+          }
+        }
+        applyColor(bestColor || fallback);
+      } catch {
+        applyColor(fallback);
+      }
+    };
+    image.onerror = () => applyColor(fallback);
+    if (currentSong?.image) image.src = currentSong.image;
+    else applyColor(fallback);
+    return () => {
+      active = false;
+      cancelAnimationFrame(animationFrame);
+    };
+  }, [currentSong?.image]);
 
   // Apply theme
   React.useEffect(() => {
@@ -169,12 +256,6 @@ const App = () => {
     };
   }, [refreshHomeFeed]);
 
-  React.useEffect(() => {
-    if (!tastePreferences.languages.length && !tastePreferences.vibes.length) {
-      setIsTastePickerOpen(true);
-    }
-  }, [tastePreferences.languages.length, tastePreferences.vibes.length]);
-
   // Handle install button click
   const handleInstallClick = async () => {
     if (!deferredPrompt) return;
@@ -219,14 +300,22 @@ const App = () => {
     if (activeNav === "home") {
       fetchTrending(activeLanguage);
       fetchNewReleases(activeLanguage);
-    } else if (activeNav === "new-releases") {
+      fetchLatestReleases();
+      fetchFeaturedAlbums();
+      fetchFeaturedMusicians();
+    } else if (activeNav === "new-releases" || activeNav === "latest") {
+      fetchLatestReleases();
       fetchNewReleases(activeLanguage);
+    } else if (activeNav === "albums") {
+      fetchFeaturedAlbums();
+    } else if (activeNav === "musicians") {
+      fetchFeaturedMusicians();
     } else if (activeNav === "trending" || activeNav === "top-charts") {
       fetchTrending(activeLanguage);
     } else if (activeNav === "free-music") {
       fetchFreeMusic();
     }
-  }, [activeNav, activeLanguage, languageRefreshKey, feedRefreshKey, fetchTrending, fetchNewReleases, fetchFreeMusic]);
+  }, [activeNav, activeLanguage, languageRefreshKey, feedRefreshKey, fetchTrending, fetchNewReleases, fetchLatestReleases, fetchFeaturedAlbums, fetchFeaturedMusicians, fetchFreeMusic]);
 
   React.useEffect(() => {
     if (activeNav === "home") fetchPersonalizedFeeds();
@@ -246,9 +335,9 @@ const App = () => {
       setAudioSource(currentSong.url);
     } else if (currentSong && !currentSong.url) {
       console.warn("Current song has no URL, skipping...");
-      playNext();
+      skipFailedTrack();
     }
-  }, [currentSong, setAudioSource, playNext]);
+  }, [currentSong, setAudioSource, skipFailedTrack]);
 
   // Handle play/pause state changes
   React.useEffect(() => {
@@ -296,18 +385,37 @@ const App = () => {
 
     audio.addEventListener("timeupdate", handleAudioProgress);
     audio.addEventListener("ended", playNext);
-    audio.addEventListener("error", (e) => {
+    const handleAudioError = () => {
       const error = audio.error;
       console.warn("Playback failed for current track, skipping...", error?.message);
-      playNext();
-    });
+      if (audio.dataset.nativeFallback === "true") return;
+      skipFailedTrack();
+    };
+    let watchdog;
+    const handleCanPlay = () => {
+      window.clearTimeout(watchdog);
+      if (currentSong?.id) failedTrackIdsRef.current.delete(currentSong.id);
+      delete audio.dataset.nativeFallback;
+    };
+    audio.addEventListener("canplay", handleCanPlay);
+    audio.addEventListener("error", handleAudioError);
+    if (currentSong?.id && currentSong.url) {
+      watchdog = window.setTimeout(() => {
+        if (failedTrackIdsRef.current.has(currentSong.id)) return;
+        failedTrackIdsRef.current.add(currentSong.id);
+        console.warn(`Track did not become playable within 6 seconds: ${currentSong.title}`);
+        skipFailedTrack();
+      }, 6000);
+    }
 
     return () => {
+      window.clearTimeout(watchdog);
       audio.removeEventListener("timeupdate", handleAudioProgress);
       audio.removeEventListener("ended", playNext);
-      audio.removeEventListener("error", playNext);
+      audio.removeEventListener("error", handleAudioError);
+      audio.removeEventListener("canplay", handleCanPlay);
     };
-  }, [audioRef, handleAudioProgress, playNext]);
+  }, [audioRef, handleAudioProgress, playNext, skipFailedTrack, currentSong]);
 
   // Handle seeking - only when initiated by user manually in the UI
   // The store's setProgress action should potentially distinguish between 
@@ -335,17 +443,36 @@ const App = () => {
     setActiveNav("search");
   };
 
+  const openAlbum = (album) => {
+    setSelectedMusician(null);
+    setSelectedAlbum(album);
+  };
+
+  const openMusician = (musician) => {
+    setSelectedAlbum(null);
+    setSelectedMusician(musician);
+  };
+
+  const playAlbumTracks = (tracks, selectedTrack) => {
+    if (!tracks?.length) return;
+    playSong(selectedTrack || tracks[0], tracks);
+    setSelectedAlbum(null);
+  };
+
   const renderHomeFeed = () => {
     const featuredSong = newReleases[0] || (isNewReleasesLoading ? null : trendingSongs[0]);
     const artistSongs = [...newReleases, ...trendingSongs, ...madeForYouSongs];
     const mood = getTimeOfDayMood();
     const seedLabel = tasteProfile.seedTrack?.artist || tasteProfile.seedTrack?.title;
+    const hour = new Date().getHours();
+    const greeting = hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening";
+    const quickPicks = [...new Map([...latestReleases, ...trendingSongs].map((song) => [song.id, song])).values()].slice(0, 6);
 
     return (
       <div className="home-feed">
         <header className="home-feed-header">
           <div>
-            <p className="eyebrow">DAILY DISCOVERY</p>
+            <p className="eyebrow">{greeting} · DAILY DISCOVERY</p>
             <h1>Made for your moment</h1>
             <p>Fresh picks for {mood.toLowerCase()}.</p>
           </div>
@@ -374,19 +501,42 @@ const App = () => {
             onClose={() => setIsTastePickerOpen(false)}
           />
         )}
+        <QuickPickGrid
+          songs={quickPicks}
+          currentSong={currentSong}
+          isPlaying={isPlaying}
+          loading={isLatestReleasesLoading || isTrendingLoading}
+          onPlay={(song) => playSong(song, quickPicks)}
+          onOpenMusician={openMusician}
+        />
         <section className="shelf-section spotlight-shelf" aria-label="Featured spotlight">
           <FeaturedSpotlight
             song={featuredSong}
             loading={isNewReleasesLoading && !newReleases.length}
             onPlay={(song) => playSong(song, newReleases)}
+            onOpenMusician={openMusician}
           />
         </section>
+        <TrackCarousel
+          title="Latest Releases"
+          subtitle="New releases from the last 30 days"
+          songs={latestReleases}
+          loading={isLatestReleasesLoading}
+          onPlay={(song) => playSong(song, latestReleases)}
+          onOpenMusician={openMusician}
+          onOpenAlbum={openAlbum}
+          sectionId="latest-drops"
+        />
+        <AlbumShelf albums={featuredAlbums} loading={isAlbumsLoading} onOpenAlbum={openAlbum} onOpenMusician={openMusician} />
+        <MusicianShelf musicians={featuredMusicians} loading={isMusiciansLoading} onOpenMusician={openMusician} />
         <TrackCarousel
           title={`Made For You — ${mood}`}
           subtitle="A daily mix shaped by your listening and favorite vibes"
           songs={madeForYouSongs}
           loading={isMadeForYouLoading}
           onPlay={(song) => playSong(song, madeForYouSongs)}
+          onOpenMusician={openMusician}
+          onOpenAlbum={openAlbum}
           sectionId="made-for-you-shelf"
           sectionClassName="personalized-shelf"
         />
@@ -396,21 +546,17 @@ const App = () => {
           songs={becauseYouListenedSongs}
           loading={isBecauseYouListenedLoading}
           onPlay={(song) => playSong(song, becauseYouListenedSongs)}
+          onOpenMusician={openMusician}
+          onOpenAlbum={openAlbum}
           sectionId="because-you-listened-shelf"
           sectionClassName="personalized-shelf"
-        />
-        <TrackCarousel
-          title="New Releases"
-          subtitle="The latest tracks, fresh from the studios"
-          songs={newReleases}
-          loading={isNewReleasesLoading}
-          onPlay={(song) => playSong(song, newReleases)}
-          sectionId="new-releases-shelf"
         />
         <TopCharts
           songs={trendingSongs}
           loading={isTrendingLoading}
           onPlay={(song) => playSong(song, trendingSongs)}
+          onOpenMusician={openMusician}
+          onOpenAlbum={openAlbum}
           onViewAll={() => setActiveNav("top-charts")}
         />
         <TrackCarousel
@@ -419,10 +565,12 @@ const App = () => {
           songs={trendingSongs}
           loading={isTrendingLoading}
           onPlay={(song) => playSong(song, trendingSongs)}
+          onOpenMusician={openMusician}
+          onOpenAlbum={openAlbum}
           sectionId="trending-shelf"
         />
         <MoodMixes onSelect={handleSearchSelection} />
-        <TopArtists songs={artistSongs} onSelect={handleSearchSelection} />
+        <TopArtists songs={artistSongs} onOpenMusician={openMusician} />
       </div>
     );
   };
@@ -438,22 +586,26 @@ const App = () => {
               songs={trendingSongs}
               loading={isTrendingLoading}
               onPlay={(song) => playSong(song, trendingSongs)}
+              onOpenMusician={openMusician}
             />
           </div>
         );
       case "new-releases":
+      case "latest":
         return (
           <div className="page-content">
             <div className="page-heading">
               <p className="eyebrow">FRESHLY RELEASED</p>
-              <h1 className="section-title">New Releases</h1>
+              <h1 className="section-title">Latest Releases</h1>
             </div>
             <TrackCarousel
-              title="Latest Songs"
+              title="Latest Drops"
               subtitle="New sounds, updated for your selection"
-              songs={newReleases}
-              loading={isNewReleasesLoading}
-              onPlay={(song) => playSong(song, newReleases)}
+              songs={latestReleases}
+              loading={isLatestReleasesLoading}
+              onPlay={(song) => playSong(song, latestReleases)}
+              onOpenMusician={openMusician}
+              onOpenAlbum={openAlbum}
               sectionId="latest-releases"
             />
           </div>
@@ -471,6 +623,20 @@ const App = () => {
             />
           </div>
         );
+      case "albums":
+        return (
+          <div className="page-content">
+            <div className="page-heading"><p className="eyebrow">FULL RELEASES</p><h1 className="section-title">Albums</h1></div>
+            <AlbumShelf albums={featuredAlbums} loading={isAlbumsLoading} onOpenAlbum={openAlbum} onOpenMusician={openMusician} title="Latest Albums" />
+          </div>
+        );
+      case "musicians":
+        return (
+          <div className="page-content">
+            <div className="page-heading"><p className="eyebrow">ARTIST DISCOVERY</p><h1 className="section-title">Musicians</h1></div>
+            <MusicianShelf musicians={featuredMusicians} loading={isMusiciansLoading} onOpenMusician={openMusician} title="Featured Musicians" />
+          </div>
+        );
       case "free-music":
         return (
           <div className="page-content">
@@ -482,16 +648,24 @@ const App = () => {
               title="Open-Music Picks"
               songs={freeMusicSongs}
               onPlay={(s) => playSong(s, freeMusicSongs)}
+              onOpenMusician={openMusician}
+              onOpenAlbum={openAlbum}
             />
           </div>
         );
       case "liked":
+        return <SongListView title="Library · Liked Songs" songs={favoriteSongs} onPlay={(s) => playSong(s, favoriteSongs)} onOpenMusician={openMusician} onOpenAlbum={openAlbum} />;
       case "library":
-        return <SongListView title="Liked Songs" songs={favoriteSongs} onPlay={(s) => playSong(s, favoriteSongs)} />;
+        return (
+          <div className="page-content library-view">
+            <SongListView title="Liked Songs" songs={favoriteSongs} onPlay={(s) => playSong(s, favoriteSongs)} onOpenMusician={openMusician} onOpenAlbum={openAlbum} />
+            <SongListView title="Recently Played" songs={history} onPlay={(s) => playSong(s, history)} onOpenMusician={openMusician} onOpenAlbum={openAlbum} />
+          </div>
+        );
       case "history":
-        return <SongListView title="History" songs={history} onPlay={(s) => playSong(s, history)} />;
+        return <SongListView title="History" songs={history} onPlay={(s) => playSong(s, history)} onOpenMusician={openMusician} onOpenAlbum={openAlbum} />;
       case "search":
-        return <SearchArea searchQuery={searchQuery} onPlaySong={playSong} />;
+        return <SearchArea searchQuery={searchQuery} onOpenAlbum={openAlbum} onOpenMusician={openMusician} />;
       default:
         return renderHomeFeed();
     }
@@ -499,8 +673,13 @@ const App = () => {
 
   return (
     <div className="app-container">
-      <div className="sidebar-area">
-        <Sidebar activeNav={activeNav} setActiveNav={setActiveNav} />
+      <div className={`sidebar-area ${isSidebarCollapsed ? "collapsed" : ""}`}>
+        <Sidebar
+          activeNav={activeNav}
+          setActiveNav={setActiveNav}
+          collapsed={isSidebarCollapsed}
+          onToggleCollapse={() => setIsSidebarCollapsed((collapsed) => !collapsed)}
+        />
       </div>
 
       <div className="topbar-area">
@@ -517,6 +696,23 @@ const App = () => {
       <main className="main-area">
         {renderMainContent()}
       </main>
+      {selectedAlbum && (
+        <AlbumDetailModal
+          album={selectedAlbum}
+          onClose={() => setSelectedAlbum(null)}
+          onOpenMusician={openMusician}
+          onPlay={playAlbumTracks}
+          currentSongId={currentSong?.id}
+        />
+      )}
+      {selectedMusician && (
+        <MusicianDetailModal
+          musician={selectedMusician}
+          onClose={() => setSelectedMusician(null)}
+          onOpenAlbum={openAlbum}
+          onPlay={playAlbumTracks}
+        />
+      )}
 
       {/* Mobile Audio Blocked Message */}
       {isMobile && showMobileAudioMessage && (
@@ -591,13 +787,16 @@ const App = () => {
           eqLabels={eqLabels}
           setEqBand={setEqBand}
           setEqPreset={setEqPreset}
+          onOpenMusician={openMusician}
+          onOpenAlbum={openAlbum}
+          ambientRgb={ambientRgb}
         />
       </div>
     </div>
   );
 };
 
-const FeaturedSpotlight = ({ song, loading, onPlay }) => {
+const FeaturedSpotlight = ({ song, loading, onPlay, onOpenMusician }) => {
   if (loading) {
     return <div className="spotlight-card spotlight-loading" role="status">Finding your newest tracks...</div>;
   }
@@ -607,7 +806,7 @@ const FeaturedSpotlight = ({ song, loading, onPlay }) => {
 
   return (
     <article className="spotlight-card">
-      <img className="spotlight-backdrop" src={song.image} alt="" aria-hidden="true" />
+      <CoverImage className="spotlight-backdrop" src={song.image} alt="" aria-hidden="true" />
       <div className="spotlight-shade" />
       <div className="spotlight-content">
         <div className="spotlight-badges">
@@ -620,19 +819,51 @@ const FeaturedSpotlight = ({ song, loading, onPlay }) => {
         </div>
         <p className="eyebrow">FEATURED SPOTLIGHT</p>
         <h1>{song.title}</h1>
-        <p className="spotlight-artist">{song.artist}</p>
+        <button type="button" className="spotlight-artist" onClick={() => onOpenMusician({ id: song.artistId, name: song.artist, source: song.source })}>{song.artist}</button>
         <button type="button" className="spotlight-play" onClick={() => onPlay(song)}>
           <span aria-hidden="true">▶</span>
           Play latest
         </button>
       </div>
-      <img className="spotlight-cover" src={song.image} alt="" />
+      <CoverImage className="spotlight-cover" src={song.image} alt="" />
     </article>
   );
 };
 
 const TASTE_LANGUAGE_OPTIONS = ["English", "Hindi", "Telugu", "Punjabi", "Tamil"];
 const TASTE_VIBE_OPTIONS = ["Electronic", "Hip-Hop", "Chill", "Instrumental", "Workout", "Focus"];
+
+const QuickPickGrid = ({ songs, currentSong, isPlaying, onPlay, onOpenMusician, loading }) => (
+  <section className="quick-picks-section" aria-label="Quick picks" aria-busy={loading && !songs.length}>
+    <div className="shelf-heading">
+      <div><h2>Quick picks</h2><p>One tap to your next favorite</p></div>
+    </div>
+    {loading && !songs.length ? (
+      <div className="quick-pick-grid" aria-label="Loading quick picks">
+        {Array.from({ length: 6 }, (_, index) => <div className="quick-pick-skeleton skeleton" key={index} />)}
+      </div>
+    ) : songs.length ? (
+      <div className="quick-pick-grid">
+        {songs.map((song) => {
+          const isCurrent = currentSong?.id === song.id && isPlaying;
+          return (
+            <article className={`quick-pick-card ${isCurrent ? "playing" : ""}`} key={song.id}>
+              <button type="button" className="quick-pick-play" onClick={() => onPlay(song)} aria-label={`Play ${song.title}`}>
+                <CoverImage src={song.image} alt="" loading="lazy" />
+                <span aria-hidden="true">{isCurrent ? "Ⅱ" : "▶"}</span>
+              </button>
+              <div className="quick-pick-copy">
+                <button type="button" className="quick-pick-title" onClick={() => onPlay(song)}>{song.title}</button>
+                <button type="button" className="quick-pick-artist" onClick={() => onOpenMusician({ id: song.artistId, name: song.artist, source: song.source })}>{song.artist}</button>
+              </div>
+              {isCurrent && <span className="quick-pick-equalizer" aria-label="Now playing"><i /><i /><i /></span>}
+            </article>
+          );
+        })}
+      </div>
+    ) : <div className="shelf-status">Quick picks will appear as music loads.</div>}
+  </section>
+);
 
 const TastePreferencePicker = ({ preferences, onSave, onClose }) => {
   const [draft, setDraft] = React.useState(preferences);
@@ -700,7 +931,7 @@ const TastePreferencePicker = ({ preferences, onSave, onClose }) => {
   );
 };
 
-const TrackCarousel = ({ title, subtitle, songs, loading, onPlay, sectionId, sectionClassName = "" }) => (
+const TrackCarousel = ({ title, subtitle, songs, loading, onPlay, onOpenMusician, onOpenAlbum, sectionId, sectionClassName = "" }) => (
   <section className={`shelf-section ${sectionClassName}`} id={sectionId}>
     <div className="shelf-heading">
       <div>
@@ -713,21 +944,15 @@ const TrackCarousel = ({ title, subtitle, songs, loading, onPlay, sectionId, sec
     ) : songs.length ? (
       <div className="track-carousel" aria-label={title}>
         {songs.map((song) => (
-          <button
-            type="button"
-            className="track-tile"
-            key={song.id}
-            data-track-id={song.id}
-            data-release-date={song.releaseDate || ""}
-            onClick={() => onPlay(song)}
-          >
-            <span className="track-tile-art">
-              <img src={song.image} alt="" loading="lazy" />
+          <article className="track-tile" key={song.id} data-track-id={song.id} data-release-date={song.releaseDate || ""}>
+            <button type="button" className="track-tile-art" onClick={() => onPlay(song)} aria-label={`Play ${song.title}`}>
+              <CoverImage src={song.image} alt="" loading="lazy" />
               <span className="track-tile-play" aria-hidden="true">▶</span>
-            </span>
-            <span className="track-tile-title">{song.title}</span>
-            <span className="track-tile-artist">{song.artist}</span>
-          </button>
+            </button>
+            <button type="button" className="track-tile-title" onClick={() => onPlay(song)}>{song.title}</button>
+            <button type="button" className="track-tile-artist" onClick={() => onOpenMusician?.({ id: song.artistId, name: song.artist, source: song.source })}>{song.artist}</button>
+            {song.albumId && <button type="button" className="track-tile-artist" onClick={() => onOpenAlbum?.({ id: song.albumId, title: song.album, artist: song.artist, artistId: song.artistId, image: song.image, source: song.source })}>{song.album}</button>}
+          </article>
         ))}
       </div>
     ) : (
@@ -736,7 +961,7 @@ const TrackCarousel = ({ title, subtitle, songs, loading, onPlay, sectionId, sec
   </section>
 );
 
-const TopCharts = ({ songs, loading, onPlay, onViewAll }) => (
+const TopCharts = ({ songs, loading, onPlay, onViewAll, onOpenMusician }) => (
   <section className="shelf-section charts-section">
     <div className="shelf-heading">
       <div>
@@ -752,15 +977,15 @@ const TopCharts = ({ songs, loading, onPlay, onViewAll }) => (
     ) : songs.length ? (
       <div className="charts-grid">
         {songs.slice(0, 10).map((song, index) => (
-          <button type="button" className="top-chart-row" key={song.id} onClick={() => onPlay(song)}>
+          <div className="top-chart-row" key={song.id}>
             <span className="chart-rank">{String(index + 1).padStart(2, "0")}</span>
-            <img src={song.image} alt="" loading="lazy" />
+            <CoverImage src={song.image} alt="" loading="lazy" />
             <span className="chart-track">
-              <strong>{song.title}</strong>
-              <small>{song.artist}</small>
+              <button type="button" onClick={() => onPlay(song)}><strong>{song.title}</strong></button>
+              <button type="button" onClick={() => onOpenMusician?.({ id: song.artistId, name: song.artist, source: song.source })}><small>{song.artist}</small></button>
             </span>
-            <span className="chart-play" aria-hidden="true">▶</span>
-          </button>
+            <button type="button" className="chart-play" aria-label={`Play ${song.title}`} onClick={() => onPlay(song)}>▶</button>
+          </div>
         ))}
       </div>
     ) : (
@@ -801,7 +1026,7 @@ const MoodMixes = ({ onSelect }) => (
   </section>
 );
 
-const TopArtists = ({ songs, onSelect }) => {
+const TopArtists = ({ songs, onOpenMusician }) => {
   const artists = [...new Map(songs
     .filter((song) => song.artist && song.artist !== "Internet Archive")
     .map((song) => [song.artist.toLowerCase(), song])).values()].slice(0, 12);
@@ -817,8 +1042,8 @@ const TopArtists = ({ songs, onSelect }) => {
       {artists.length ? (
         <div className="artist-carousel">
           {artists.map((song) => (
-            <button type="button" className="artist-tile" key={song.artist} onClick={() => onSelect(song.artist)}>
-              <img src={song.image} alt="" loading="lazy" />
+            <button type="button" className="artist-tile" key={song.artist} onClick={() => onOpenMusician({ id: song.artistId, name: song.artist, image: song.image, source: song.source })}>
+              <CoverImage src={song.image} alt="" loading="lazy" />
               <span>{song.artist}</span>
             </button>
           ))}
@@ -831,7 +1056,7 @@ const TopArtists = ({ songs, onSelect }) => {
 };
 
 // Generic list view for Liked/History
-const SongListView = ({ title, songs, onPlay }) => {
+const SongListView = ({ title, songs, onPlay, onOpenMusician, onOpenAlbum }) => {
   return (
     <div className="main-area-content">
       <div className="search-results-section">
@@ -843,7 +1068,7 @@ const SongListView = ({ title, songs, onPlay }) => {
             {songs.map((song) => (
               <div key={song.id} className="song-card" onClick={() => onPlay(song)}>
                 <div className="song-image-container">
-                  <img src={song.image} alt={song.title} className="song-image" />
+                  <CoverImage src={song.image} alt={song.title} className="song-image" />
                   <button
                     className="card-play-btn"
                     onClick={(e) => {
@@ -856,7 +1081,14 @@ const SongListView = ({ title, songs, onPlay }) => {
                 </div>
                 <div className="song-info-card">
                   <h3 className="song-title-card text-ellipsis">{song.title}</h3>
-                  <p className="song-artist-card text-ellipsis">{song.artist}</p>
+                  <button type="button" className="song-artist-card text-ellipsis entity-subtitle-link" onClick={(event) => {
+                    event.stopPropagation();
+                    onOpenMusician({ id: song.artistId, name: song.artist, source: song.source });
+                  }}>{song.artist}</button>
+                  {song.albumId && <button type="button" className="entity-subtitle-link text-ellipsis" onClick={(event) => {
+                    event.stopPropagation();
+                    onOpenAlbum({ id: song.albumId, title: song.album, artist: song.artist, artistId: song.artistId, image: song.image, source: song.source });
+                  }}>{song.album}</button>}
                   <span className="song-source-badge">
                     {song.source || (song.local ? "Local" : "Open Music")}
                   </span>

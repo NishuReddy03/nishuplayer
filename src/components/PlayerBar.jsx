@@ -1,5 +1,6 @@
 import React from "react";
 import { useMusicStoreWithActions } from "../store";
+import { CoverImage } from "./BrowseViews.jsx";
 
 // Icon components (inline SVGs)
 const PlayIcon = ({ size = 24 }) => (
@@ -74,11 +75,16 @@ const PlayerBar = ({
   eqLabels = [],
   setEqBand,
   setEqPreset,
+  onOpenMusician,
+  onOpenAlbum,
+  ambientRgb = "29, 185, 84",
 }) => {
   const localFilesInputRef = React.useRef(null);
   const sleepTimerRef = React.useRef(null);
   const visualizerRef = React.useRef(null);
   const sheetVisualizerRef = React.useRef(null);
+  const progressPointerRef = React.useRef(null);
+  const volumePointerRef = React.useRef(null);
   const {
     currentSong,
     queue,
@@ -158,12 +164,12 @@ const PlayerBar = ({
 
         context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
         context.clearRect(0, 0, bounds.width, bounds.height);
-        const bars = Math.min(48, Math.floor(bounds.width / 4));
+        const bars = Math.min(24, Math.floor(bounds.width / 8));
         const gap = 2;
         const barWidth = bars ? Math.max(1, (bounds.width - gap * (bars - 1)) / bars) : 0;
         const gradient = context.createLinearGradient(0, bounds.height, 0, 0);
-        gradient.addColorStop(0, "#18c77a");
-        gradient.addColorStop(1, "#8df5cb");
+        gradient.addColorStop(0, `rgb(${ambientRgb})`);
+        gradient.addColorStop(1, "rgb(220 255 238)");
         context.fillStyle = gradient;
 
         for (let index = 0; index < bars; index += 1) {
@@ -177,7 +183,7 @@ const PlayerBar = ({
 
     animationFrame = window.requestAnimationFrame(draw);
     return () => window.cancelAnimationFrame(animationFrame);
-  }, [analyserNode, isPlaying, isNowPlayingOpen]);
+  }, [analyserNode, isPlaying, isNowPlayingOpen, ambientRgb]);
 
   const formatTime = (seconds) => {
     if (!seconds || isNaN(seconds)) return "0:00";
@@ -195,6 +201,16 @@ const PlayerBar = ({
     setProgress(newProgress);
   };
 
+  const handleProgressPointerDown = (event) => {
+    event.currentTarget.setPointerCapture(event.pointerId);
+    progressPointerRef.current = event.pointerId;
+    handleProgressClick(event);
+  };
+
+  const handleProgressPointerMove = (event) => {
+    if (progressPointerRef.current === event.pointerId && event.buttons) handleProgressClick(event);
+  };
+
   const handleVolumeClick = (e) => {
     const volumeBar = e.currentTarget;
     const clickX = e.clientX - volumeBar.getBoundingClientRect().left;
@@ -202,6 +218,16 @@ const PlayerBar = ({
     if (!width) return;
     const newVolume = Math.max(0, Math.min(1, clickX / width));
     setVolume(newVolume);
+  };
+
+  const handleVolumePointerDown = (event) => {
+    event.currentTarget.setPointerCapture(event.pointerId);
+    volumePointerRef.current = event.pointerId;
+    handleVolumeClick(event);
+  };
+
+  const handleVolumePointerMove = (event) => {
+    if (volumePointerRef.current === event.pointerId && event.buttons) handleVolumeClick(event);
   };
 
   const isFavorite = currentSong ? favoriteSongs.some((s) => s.id === currentSong.id) : false;
@@ -243,11 +269,6 @@ const PlayerBar = ({
     if (window.matchMedia("(max-width: 900px)").matches) setIsNowPlayingOpen(true);
   };
 
-  const openEqualizerTab = () => {
-    setIsNowPlayingOpen(true);
-    setIsEqOpen(true);
-  };
-
   return (
     <div className="playerbar">
       {isPlaying && currentSong && (
@@ -267,11 +288,25 @@ const PlayerBar = ({
               onClick={openNowPlayingSheet}
               aria-label="Open now playing"
             >
-              <img src={currentSong.image} alt="" className="album-art-placeholder" />
+              <CoverImage src={currentSong.image} alt="" className="album-art-placeholder" />
             </button>
             <div className="song-info">
               <div className="song-title-row">
-                <div className="song-title text-ellipsis">{currentSong.title}</div>
+                <button
+                  type="button"
+                  className="song-title text-ellipsis player-entity-link"
+                  onClick={() => onOpenAlbum?.({
+                    id: currentSong.albumId,
+                    title: currentSong.album,
+                    artist: currentSong.artist,
+                    artistId: currentSong.artistId,
+                    image: currentSong.image,
+                    releaseDate: currentSong.releaseDate,
+                    source: currentSong.source,
+                  })}
+                >
+                  {currentSong.title}
+                </button>
                 <span
                   className="quality-source-pill"
                   title={`Active stream: ${qualityLabel}${activeAudioQuality?.format ? ` ${activeAudioQuality.format}` : ""} · ${sourceLabel}${currentSong.royaltyFree ? " · Creative Commons licensed" : ""}`}
@@ -279,7 +314,30 @@ const PlayerBar = ({
                   {sourcePillLabel}
                 </span>
               </div>
-              <div className="song-artist text-ellipsis">{currentSong.artist}</div>
+              <button
+                type="button"
+                className="song-artist text-ellipsis player-entity-link"
+                onClick={() => onOpenMusician?.({ id: currentSong.artistId, name: currentSong.artist, source: currentSong.source })}
+              >
+                {currentSong.artist}
+              </button>
+              {currentSong.album && (
+                <button
+                  type="button"
+                  className="song-album text-ellipsis player-entity-link"
+                  onClick={() => onOpenAlbum?.({
+                    id: currentSong.albumId,
+                    title: currentSong.album,
+                    artist: currentSong.artist,
+                    artistId: currentSong.artistId,
+                    image: currentSong.image,
+                    releaseDate: currentSong.releaseDate,
+                    source: currentSong.source,
+                  })}
+                >
+                  {currentSong.album}
+                </button>
+              )}
             </div>
             <button
               className="heart-btn"
@@ -356,7 +414,13 @@ const PlayerBar = ({
           <span className="time-text">
             {currentSong ? formatTime(progress * currentSong.duration) : "0:00"}
           </span>
-          <div className="progress-bar" onClick={handleProgressClick}>
+          <div
+            className="progress-bar"
+            onClick={handleProgressClick}
+            onPointerDown={handleProgressPointerDown}
+            onPointerMove={handleProgressPointerMove}
+            onPointerUp={() => { progressPointerRef.current = null; }}
+          >
             <div className="progress-fill" style={{ width: `${progress * 100}%` }} />
           </div>
           <span className="time-text">
@@ -487,7 +551,13 @@ const PlayerBar = ({
               <VolumeIcon size={20} />
             )}
           </button>
-          <div className="volume-bar" onClick={handleVolumeClick}>
+          <div
+            className="volume-bar"
+            onClick={handleVolumeClick}
+            onPointerDown={handleVolumePointerDown}
+            onPointerMove={handleVolumePointerMove}
+            onPointerUp={() => { volumePointerRef.current = null; }}
+          >
             <div className="volume-fill" style={{ width: `${volume * 100}%` }} />
           </div>
         </div>
@@ -515,9 +585,10 @@ const PlayerBar = ({
               </button>
               {currentSong ? (
                 <>
-                  <img src={currentSong.image} alt="" className="sheet-backdrop-art" aria-hidden="true" />
+                  <div className="sheet-drag-handle" aria-hidden="true" />
+                  <CoverImage src={currentSong.image} alt="" className="sheet-backdrop-art" aria-hidden="true" />
                   <p className="sheet-eyebrow">Now Playing</p>
-                  <img src={currentSong.image} alt="" className="sheet-album-art" />
+                  <CoverImage src={currentSong.image} alt="" className={`sheet-album-art ${isPlaying ? "is-playing" : "is-paused"}`} />
                   {isPlaying && (
                     <canvas
                       ref={sheetVisualizerRef}
@@ -527,8 +598,23 @@ const PlayerBar = ({
                   )}
                   <div className="sheet-track-heading">
                     <div>
-                      <h2>{currentSong.title}</h2>
-                      <p>{currentSong.artist}</p>
+                      <button type="button" className="sheet-track-title-link" onClick={() => onOpenAlbum?.({
+                        id: currentSong.albumId,
+                        title: currentSong.album,
+                        artist: currentSong.artist,
+                        artistId: currentSong.artistId,
+                        image: currentSong.image,
+                        source: currentSong.source,
+                      })}>{currentSong.title}</button>
+                      <button type="button" className="player-entity-link" onClick={() => onOpenMusician?.({ id: currentSong.artistId, name: currentSong.artist, source: currentSong.source })}>{currentSong.artist}</button>
+                      <button type="button" className="player-entity-link sheet-album-link" onClick={() => onOpenAlbum?.({
+                        id: currentSong.albumId,
+                        title: currentSong.album,
+                        artist: currentSong.artist,
+                        artistId: currentSong.artistId,
+                        image: currentSong.image,
+                        source: currentSong.source,
+                      })}>{currentSong.album}</button>
                     </div>
                     <span className="quality-source-pill">{sourcePillLabel}</span>
                     <button
@@ -541,7 +627,13 @@ const PlayerBar = ({
                     </button>
                   </div>
                   <div className="sheet-progress">
-                    <div className="progress-bar" onClick={handleProgressClick}>
+                    <div
+                      className="progress-bar"
+                      onClick={handleProgressClick}
+                      onPointerDown={handleProgressPointerDown}
+                      onPointerMove={handleProgressPointerMove}
+                      onPointerUp={() => { progressPointerRef.current = null; }}
+                    >
                       <div className="progress-fill" style={{ width: `${progress * 100}%` }} />
                     </div>
                     <div className="sheet-time-row">
@@ -550,11 +642,13 @@ const PlayerBar = ({
                     </div>
                   </div>
                   <div className="sheet-controls">
+                    <button type="button" className={`control-btn small ${isShuffle ? "active" : ""}`} onClick={toggleShuffle} aria-label="Toggle shuffle"><ShuffleIcon size={18} active={isShuffle} /></button>
                     <button type="button" className="control-btn" onClick={playPrevious} aria-label="Previous track"><SkipPrevIcon /></button>
                     <button type="button" className="play-pause-btn" onClick={togglePlayPause} aria-label={isPlaying ? "Pause" : "Play"}>
                       {isPlaying ? <PauseIcon /> : <PlayIcon />}
                     </button>
                     <button type="button" className="control-btn" onClick={skipTrack} aria-label="Next track"><SkipNextIcon /></button>
+                    <button type="button" className={`control-btn small ${isRepeat ? "active" : ""}`} onClick={toggleRepeat} aria-label="Toggle repeat"><RepeatIcon size={18} active={isRepeat} /></button>
                   </div>
                 </>
               ) : (
@@ -605,6 +699,19 @@ const PlayerBar = ({
               </div>
               {isEqOpen && (
                 <div className="sheet-eq-panel">
+                  <div className="quick-eq-presets" aria-label="Equalizer presets">
+                    {[["Flat", "Flat"], ["Extreme Bass", "Bass"], ["Club / EDM", "Club"], ["Vocal Clarity", "Vocal"]].map(([preset, label]) => (
+                      <button
+                        type="button"
+                        key={preset}
+                        className={eqPreset === preset ? "active" : ""}
+                        onClick={() => setEqPreset(preset)}
+                        aria-pressed={eqPreset === preset}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
                   <label className="eq-preset-label">
                     Bass &amp; studio presets
                     <select value={eqPreset} onChange={(event) => setEqPreset(event.target.value)}>
@@ -634,8 +741,8 @@ const PlayerBar = ({
                 </div>
               )}
               {currentSong && (
-                <div className="sheet-queue">
-                  <h3>Up next</h3>
+                <details className="sheet-queue">
+                  <summary>Up next <span>{queue.filter((song) => song.id !== currentSong.id).length} tracks</span></summary>
                   {queue.filter((song) => song.id !== currentSong.id).slice(0, 5).map((song) => (
                     <button
                       type="button"
@@ -643,20 +750,21 @@ const PlayerBar = ({
                       key={song.id}
                       onClick={() => playSong(song, queue)}
                     >
-                      <img src={song.image} alt="" loading="lazy" />
+                      <CoverImage src={song.image} alt="" loading="lazy" />
                       <span><strong>{song.title}</strong><small>{song.artist}</small></span>
                     </button>
                   ))}
                   {queue.filter((song) => song.id !== currentSong.id).length === 0 && (
                     <p className="queue-empty">Add a track to hear what plays next.</p>
                   )}
-                </div>
+                </details>
               )}
             </section>
           </div>
         )}
       </div>
       <div className="mobile-mini-player">
+        <div className="mini-player-progress" aria-hidden="true"><span style={{ width: `${progress * 100}%` }} /></div>
         <button
           type="button"
           className="mini-player-open"
@@ -664,7 +772,7 @@ const PlayerBar = ({
           aria-label={currentSong ? "Open now playing" : "Go to Home"}
         >
           {currentSong?.image ? (
-            <img src={currentSong.image} alt="" />
+            <CoverImage src={currentSong.image} alt="" />
           ) : (
             <span className="mini-player-placeholder" aria-hidden="true">♫</span>
           )}
@@ -682,25 +790,34 @@ const PlayerBar = ({
         >
           {isPlaying ? <PauseIcon size={19} /> : <PlayIcon size={19} />}
         </button>
+        <button
+          type="button"
+          className="mini-player-next"
+          onClick={skipTrack}
+          disabled={!currentSong}
+          aria-label="Next track"
+        >
+          <SkipNextIcon size={20} />
+        </button>
       </div>
       <nav className="mobile-tab-bar" aria-label="Mobile navigation">
         {[
           { id: "home", label: "Home", icon: "⌂" },
-          { id: "search", label: "Search", icon: "⌕" },
-          { id: "liked", label: "Library", icon: "♡" },
-          { id: "eq", label: "EQ", icon: "≋" },
+          { id: "latest", label: "Latest", icon: "✦" },
+          { id: "albums", label: "Albums", icon: "▣" },
+          { id: "musicians", label: "Musicians", icon: "♫" },
+          { id: "library", label: "Library", icon: "♡" },
         ].map((tab) => (
           <button
             type="button"
             className={`mobile-tab-item ${
               activeNav === tab.id
-              || (tab.id === "liked" && ["liked", "history"].includes(activeNav))
-              || (tab.id === "eq" && isNowPlayingOpen && isEqOpen)
+              || (tab.id === "library" && ["liked", "history"].includes(activeNav))
                 ? "active"
                 : ""
             }`}
             key={tab.id}
-            onClick={() => tab.id === "eq" ? openEqualizerTab() : onNavigate(tab.id)}
+            onClick={() => onNavigate(tab.id)}
             aria-label={tab.label}
           >
             <span className="mobile-tab-icon" aria-hidden="true">{tab.icon}</span>

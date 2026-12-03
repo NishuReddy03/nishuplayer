@@ -5,6 +5,9 @@ import { buildTasteProfile, normalizeTastePreferences } from "./taste.js";
 let trendingRequestId = 0;
 let newReleasesRequestId = 0;
 let personalizedRequestId = 0;
+let latestRequestId = 0;
+let albumsRequestId = 0;
+let musiciansRequestId = 0;
 
 const readStoredValue = (key, fallback) => {
   try {
@@ -100,10 +103,16 @@ export const musicStore = createStore((setState, getState) => {
     tasteProfile,
     trendingSongs: [],
     newReleases: [],
+    latestReleases: [],
+    featuredAlbums: [],
+    featuredMusicians: [],
     madeForYouSongs: [],
     becauseYouListenedSongs: [],
     isTrendingLoading: false,
     isNewReleasesLoading: false,
+    isLatestReleasesLoading: false,
+    isAlbumsLoading: false,
+    isMusiciansLoading: false,
     isMadeForYouLoading: false,
     isBecauseYouListenedLoading: false,
     languageRefreshKey: 0,
@@ -154,7 +163,11 @@ export const musicStore = createStore((setState, getState) => {
       const state = getState();
       const { queue, currentSong, isShuffle, isRepeat, autoplay } = state;
 
-      if (!currentSong || queue.length === 0) return;
+      if (!currentSong) return;
+      if (queue.length === 0) {
+        setState({ isPlaying: false, progress: 0 });
+        return;
+      }
 
       if (isRepeat) {
         // Repeat current song
@@ -218,6 +231,20 @@ export const musicStore = createStore((setState, getState) => {
         setState({ skippedTracks, tasteProfile });
       }
       return getState().playNext();
+    },
+
+    skipFailedTrack: () => {
+      const state = getState();
+      const { queue, currentSong } = state;
+      if (!currentSong) return;
+      const currentIndex = queue.findIndex((song) => song.id === currentSong.id);
+      const nextSong = queue.slice(currentIndex + 1).find((song) => song.id !== currentSong.id)
+        || queue.find((song) => song.id !== currentSong.id);
+      if (nextSong) {
+        state.playSong(nextSong, queue);
+      } else {
+        setState({ isPlaying: false, progress: 0, isRepeat: false });
+      }
     },
 
     // Action: Play local audio files selected by the user
@@ -366,6 +393,49 @@ export const musicStore = createStore((setState, getState) => {
       }
     },
 
+    fetchLatestReleases: async () => {
+      const requestId = ++latestRequestId;
+      setState({ isLatestReleasesLoading: true });
+      try {
+        const { getLatestReleases } = await import("./api");
+        const songs = await getLatestReleases();
+        if (requestId === latestRequestId) {
+          setState({ latestReleases: songs, isLatestReleasesLoading: false });
+        }
+      } catch (error) {
+        console.error("Fetch latest releases failed:", error);
+        if (requestId === latestRequestId) {
+          setState({ latestReleases: [], isLatestReleasesLoading: false });
+        }
+      }
+    },
+
+    fetchFeaturedAlbums: async () => {
+      const requestId = ++albumsRequestId;
+      setState({ isAlbumsLoading: true });
+      try {
+        const { getFeaturedAlbums } = await import("./api");
+        const albums = await getFeaturedAlbums();
+        if (requestId === albumsRequestId) setState({ featuredAlbums: albums, isAlbumsLoading: false });
+      } catch (error) {
+        console.error("Fetch featured albums failed:", error);
+        if (requestId === albumsRequestId) setState({ featuredAlbums: [], isAlbumsLoading: false });
+      }
+    },
+
+    fetchFeaturedMusicians: async () => {
+      const requestId = ++musiciansRequestId;
+      setState({ isMusiciansLoading: true });
+      try {
+        const { getFeaturedMusicians } = await import("./api");
+        const musicians = await getFeaturedMusicians();
+        if (requestId === musiciansRequestId) setState({ featuredMusicians: musicians, isMusiciansLoading: false });
+      } catch (error) {
+        console.error("Fetch featured musicians failed:", error);
+        if (requestId === musiciansRequestId) setState({ featuredMusicians: [], isMusiciansLoading: false });
+      }
+    },
+
     // Action: Fetch both personal recommendation shelves
     fetchPersonalizedFeeds: async () => {
       const requestId = ++personalizedRequestId;
@@ -471,10 +541,10 @@ export const musicStore = createStore((setState, getState) => {
       const nextPage = state.searchPage + 1;
       try {
         const { searchSongs } = await import("./api");
-        const moreSongs = await searchSongs(query, nextPage);
-        if (moreSongs.length > 0) {
+        const moreResults = await searchSongs(query, nextPage);
+        if (moreResults.tracks.length > 0) {
           setState({
-            queue: [...state.queue, ...moreSongs],
+            queue: [...state.queue, ...moreResults.tracks],
             searchPage: nextPage,
           });
         }
@@ -511,6 +581,7 @@ export const useMusicStoreWithActions = () => {
     playLocalFiles: s.playLocalFiles,
     playNext: s.playNext,
     skipTrack: s.skipTrack,
+    skipFailedTrack: s.skipFailedTrack,
     playPrevious: s.playPrevious,
     togglePlayPause: s.togglePlayPause,
     pausePlayback: s.pausePlayback,
@@ -524,6 +595,9 @@ export const useMusicStoreWithActions = () => {
     toggleFavorite: s.toggleFavorite,
     fetchTrending: s.fetchTrending,
     fetchNewReleases: s.fetchNewReleases,
+    fetchLatestReleases: s.fetchLatestReleases,
+    fetchFeaturedAlbums: s.fetchFeaturedAlbums,
+    fetchFeaturedMusicians: s.fetchFeaturedMusicians,
     fetchPersonalizedFeeds: s.fetchPersonalizedFeeds,
     fetchFreeMusic: s.fetchFreeMusic,
     setLanguage: s.setLanguage,

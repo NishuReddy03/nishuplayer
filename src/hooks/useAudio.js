@@ -25,6 +25,10 @@ export const useAudio = () => {
   const eqNodesRef = React.useRef([]);
   const analyserNodeRef = React.useRef(null);
   const compressorNodeRef = React.useRef(null);
+  const nativeFallbackUrlRef = React.useRef("");
+  const bypassWebAudioRef = React.useRef(false);
+  const volumeRef = React.useRef(1);
+  const audioErrorHandlerRef = React.useRef(null);
 
   const [isAudioContextReady, setIsAudioContextReady] = React.useState(false);
   const [isMobileAudioBlocked, setIsMobileAudioBlocked] = React.useState(false);
@@ -48,7 +52,7 @@ export const useAudio = () => {
   const connectAudioSource = React.useCallback(() => {
     const audio = audioRef.current;
     const context = audioContextRef.current;
-    if (!audio || !context || context.state !== "running" || !eqNodesRef.current[0] || sourceNodeRef.current) return;
+    if (!audio || !context || context.state !== "running" || !eqNodesRef.current[0] || sourceNodeRef.current || bypassWebAudioRef.current) return;
 
     try {
       sourceNodeRef.current = context.createMediaElementSource(audio);
@@ -195,12 +199,32 @@ export const useAudio = () => {
       audio.crossOrigin = "anonymous";
 
       audio.addEventListener("canplay", connectAudioSource);
-      audio.addEventListener("error", () => {
-        console.error("Audio Error:", audio.error?.message);
+      const handleAudioError = () => {
+        const sourceUrl = audio.currentSrc || audio.src;
+        if (audio.hasAttribute("crossorigin") && nativeFallbackUrlRef.current !== sourceUrl) {
+          nativeFallbackUrlRef.current = sourceUrl;
+          bypassWebAudioRef.current = true;
+          audio.dataset.nativeFallback = "true";
+          if (sourceNodeRef.current && gainNodeRef.current && audioContextRef.current) {
+            try {
+              sourceNodeRef.current.disconnect();
+              sourceNodeRef.current.connect(gainNodeRef.current);
+              gainNodeRef.current.gain.value = volumeRef.current * 0.7079;
+            } catch (error) {
+              console.warn("Could not bypass the equalizer for this stream:", error);
+            }
+          }
+          audio.removeAttribute("crossorigin");
+          audio.load();
+          return;
+        }
+        console.warn("Audio stream failed:", audio.error?.message);
         if (isMobile) {
           setIsMobileAudioBlocked(true);
         }
-      });
+      };
+      audioErrorHandlerRef.current = handleAudioError;
+      audio.addEventListener("error", handleAudioError);
 
       audioRef.current = audio;
     }
@@ -210,6 +234,8 @@ export const useAudio = () => {
         audioRef.current.pause();
         audioRef.current.src = "";
         audioRef.current.removeEventListener("canplay", connectAudioSource);
+        if (audioErrorHandlerRef.current) audioRef.current.removeEventListener("error", audioErrorHandlerRef.current);
+        audioErrorHandlerRef.current = null;
         audioRef.current = null;
       }
       if (audioContextRef.current) {
@@ -227,6 +253,18 @@ export const useAudio = () => {
 
     // Ensure URL is HTTPS to avoid mixed-content blocks on mobile
     const secureUrl = url.replace(/^http:\/\//i, "https://");
+    if (bypassWebAudioRef.current && sourceNodeRef.current && eqNodesRef.current[0]) {
+      try {
+        sourceNodeRef.current.disconnect();
+        sourceNodeRef.current.connect(eqNodesRef.current[0]);
+      } catch (error) {
+        console.warn("Could not reconnect the equalizer for this stream:", error);
+      }
+    }
+    bypassWebAudioRef.current = false;
+    nativeFallbackUrlRef.current = "";
+    delete audioRef.current.dataset.nativeFallback;
+    audioRef.current.crossOrigin = "anonymous";
     audioRef.current.src = secureUrl;
     audioRef.current.load();
   }, []);
@@ -300,9 +338,7 @@ export const useAudio = () => {
       }
       return true;
     } catch (error) {
-      console.error("Play failed:", error);
-      console.error("Error name:", error.name);
-      console.error("Error message:", error.message);
+      console.warn("Play failed:", error);
 
       // If autoplay is blocked, we need user interaction
       if (error.name === "NotAllowedError") {
@@ -344,6 +380,7 @@ export const useAudio = () => {
   // Set volume with better Web Audio support
   const setVolume = React.useCallback((volume) => {
     const clampedVolume = Math.max(0, Math.min(1, volume));
+    volumeRef.current = clampedVolume;
 
     if (sourceNodeRef.current && gainNodeRef.current) {
       try {
