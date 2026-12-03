@@ -98,7 +98,7 @@ const SearchArea = ({ searchQuery }) => {
       <div className="search-results-section">
         <h2 className="section-title">Top Results for "{searchQuery}"</h2>
 
-        {loading && <div className="loading-spinner">Searching JioSaavn Library...</div>}
+        {loading && <div className="loading-spinner">Searching open-music providers...</div>}
         {error && <div className="error-message">{error}</div>}
         {!loading && !error && songs.length === 0 && searchQuery.length > 2 && (
           <div className="empty-message">No results found for "{searchQuery}"</div>

@@ -255,7 +255,7 @@ const App = () => {
             />
             {trendingSongs.length === 0 ? (
               <div className="empty-message">
-                <p>JioSaavn mirrors are currently unavailable (402 Error).</p>
+                <p>No tracks were found from the open-music providers.</p>
                 <button 
                   className="mobile-audio-btn" 
                   onClick={() => setActiveNav("free-music")}
@@ -298,9 +298,9 @@ const App = () => {
       case "free-music":
         return (
           <div className="main-area-content">
-            <h1 className="section-title">Open Platform Music (Jamendo)</h1>
+            <h1 className="section-title">Open Platform Music</h1>
             <SongListView
-              title="Royalty Free Hits"
+              title="Open-Music Picks"
               songs={freeMusicSongs}
               onPlay={(s) => playSong(s, freeMusicSongs)}
             />

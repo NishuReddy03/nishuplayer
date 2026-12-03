@@ -140,7 +140,7 @@ const Sidebar = ({ activeNav, setActiveNav, onNavClick }) => {
             onClick={() => handleNavClick("free-music")}
           >
             <MusicIcon size={24} />
-            <span>Royalty-Free Music</span>
+            <span>Open Music</span>
           </li>
         </ul>
       </div>

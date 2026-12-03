@@ -204,7 +204,7 @@ Use [TESTING_CHECKLIST.md](./TESTING_CHECKLIST.md) to verify all fixes
 - **React 19** - UI framework
 - **Vite** - Build tool
 - **Web Audio API** - Audio processing
-- **JioSaavn API** - Music source
+- **Jamendo, Audius, and Internet Archive APIs** - Open-music sources
 - **CSS3** - Styling
 - **Service Workers** - PWA support
 - **localStorage** - Data persistence

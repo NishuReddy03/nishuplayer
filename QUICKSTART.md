@@ -183,13 +183,11 @@ Expected times on standard 4G connection:
 
 ## API Information
 
-Music source: **JioSaavn**
-- Free music streaming API
-- 320 kbps quality available
-- Lyrics, images, metadata included
-- No authentication needed
-
-Endpoint: `https://jiosaavn-api-privatecvc2.vercel.app`
+Music sources: **Jamendo, Audius, and Internet Archive**
+- Jamendo provides Creative Commons tracks and tag-based discovery
+- Audius provides high-quality streams through its discovered API host
+- Internet Archive results are included only when metadata identifies a public-domain license
+- Set `VITE_JAMENDO_CLIENT_ID` to an active Jamendo API client ID when building
 
 ## Next Steps
 

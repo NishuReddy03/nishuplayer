@@ -1,11 +1,11 @@
 # 🎵 NishuPlayer - High Quality Music Player
 
-A modern, feature-rich music player web application built with **React** and **Web Audio API**. Stream songs from JioSaavn with advanced controls including equalizer, shuffle, repeat, and favorites management.
+A modern, feature-rich music player web application built with **React** and **Web Audio API**. Discover open-source and Creative Commons music from Jamendo, Audius, and the Internet Archive, with equalizer, shuffle, repeat, and favorites controls.
 
 ## ✨ Features
 
 - 🎵 **High-Quality Audio Streaming** - Stream music with multiple quality options
-- 🔍 **Real-time Search** - Search and play songs from JioSaavn database
+- 🔍 **Real-time Search** - Search and play music across open-music providers
 - 🎚️ **Equalizer** - Adjust Bass and Treble in real-time
 - 🔀 **Shuffle Mode** - Randomize playback order
 - 🔁 **Repeat Mode** - Loop current song or queue
@@ -73,7 +73,7 @@ nishuplayer/
 │   │   └── useAudioProgress.js # Progress tracking
 │   ├── App.jsx                # Main app component
 │   ├── main.jsx               # React entry point
-│   ├── api.js                 # JioSaavn API integration
+│   ├── api.js                 # Jamendo, Audius, and Internet Archive APIs
 │   ├── store.js               # State management
 │   └── styles.css             # All styling
 ├── index.html                 # HTML entry point
@@ -119,7 +119,7 @@ nishuplayer/
 - **Audio API**: Web Audio API with Biquad Filters
 - **Styling**: CSS3 with CSS Variables
 - **Build Tool**: Vite
-- **API**: JioSaavn (free music streaming)
+- **Music APIs**: Jamendo, Audius, and Internet Archive
 - **PWA**: Service Workers & Manifests
 - **Storage**: localStorage for favorites and theme
 
@@ -150,7 +150,8 @@ nishuplayer/
 
 ## 🐛 Known Limitations
 
-- Song availability depends on JioSaavn API (may vary by region)
+- Song availability depends on provider availability and each track's license
+- Jamendo requires an active public client ID; configure `VITE_JAMENDO_CLIENT_ID` at build time
 - Audio quality limited by source API
 - Playlist creation not yet implemented
 - Social features (sharing, recommendations) not implemented
@@ -183,10 +184,10 @@ nishuplayer/
 - Reactive subscriptions
 
 **API Module**
-- JioSaavn integration
-- Search debouncing
-- Error handling
-- URL quality optimization
+- Parallel search across Jamendo, Audius, and public-domain Internet Archive audio
+- Jamendo genre, mood, regional, and instrumental tag filtering
+- Audius host discovery and high-quality stream URLs
+- Public-domain license checks for Internet Archive results
 
 ## 📄 License
 
@@ -194,7 +195,7 @@ This project is open source and available for personal use.
 
 ## 🙏 Credits
 
-- **Music API**: JioSaavn
+- **Music APIs**: Jamendo, Audius, and Internet Archive
 - **Icons**: Built with SVG
 - **Fonts**: Google Fonts (Inter)
 - **Framework**: React & Vite
