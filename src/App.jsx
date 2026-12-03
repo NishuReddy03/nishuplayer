@@ -44,6 +44,7 @@ const App = () => {
   const feedDateRef = React.useRef(localStorage.getItem("nishu_feed_date"));
   const hiddenAtRef = React.useRef(null);
   const failedTrackIdsRef = React.useRef(new Set());
+  const localAudioInputRef = React.useRef(null);
 
   const refreshHomeFeed = React.useCallback(() => {
     const dateKey = getFeedDateKey();
@@ -96,6 +97,7 @@ const App = () => {
     activeLanguage,
     playNext,
     skipFailedTrack,
+    playLocalFiles,
     setProgress,
     setVolume,
     playSong,
@@ -443,6 +445,13 @@ const App = () => {
     setActiveNav("search");
   };
 
+  const openLocalAudioPicker = () => localAudioInputRef.current?.click();
+  const handleLocalAudioSelection = (event) => {
+    const files = Array.from(event.target.files || []);
+    if (files.length) playLocalFiles(files);
+    event.target.value = "";
+  };
+
   const openAlbum = (album) => {
     setSelectedMusician(null);
     setSelectedAlbum(album);
@@ -658,6 +667,10 @@ const App = () => {
       case "library":
         return (
           <div className="page-content library-view">
+            <div className="page-heading library-heading">
+              <div><p className="eyebrow">YOUR COLLECTION</p><h1 className="section-title">Library</h1></div>
+              <button type="button" className="local-files-action" onClick={openLocalAudioPicker}>Local High-Res Files</button>
+            </div>
             <SongListView title="Liked Songs" songs={favoriteSongs} onPlay={(s) => playSong(s, favoriteSongs)} onOpenMusician={openMusician} onOpenAlbum={openAlbum} />
             <SongListView title="Recently Played" songs={history} onPlay={(s) => playSong(s, history)} onOpenMusician={openMusician} onOpenAlbum={openAlbum} />
           </div>
@@ -679,8 +692,19 @@ const App = () => {
           setActiveNav={setActiveNav}
           collapsed={isSidebarCollapsed}
           onToggleCollapse={() => setIsSidebarCollapsed((collapsed) => !collapsed)}
+          onPickLocalFiles={openLocalAudioPicker}
         />
       </div>
+
+      <input
+        ref={localAudioInputRef}
+        className="local-audio-input"
+        type="file"
+        accept=".mp3,.flac,.wav,.m4a,audio/mpeg,audio/flac,audio/wav,audio/mp4,audio/x-m4a"
+        multiple
+        onChange={handleLocalAudioSelection}
+        aria-label="Choose local audio files"
+      />
 
       <div className="topbar-area">
         <Topbar

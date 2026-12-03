@@ -253,8 +253,8 @@ export const musicStore = createStore((setState, getState) => {
         .filter((file) => {
           if (typeof File === "undefined" || !(file instanceof File)) return false;
           const extension = file.name.split(".").pop()?.toLowerCase();
-          return ["flac", "wav", "mp3"].includes(extension)
-            || /audio\/(flac|wav|x-wav|mpeg)/i.test(file.type);
+          return ["flac", "wav", "mp3", "m4a"].includes(extension)
+            || /audio\/(flac|wav|wave|x-wav|mpeg|mp4|x-m4a|aac)/i.test(file.type);
         })
         .map((file, index) => {
           const extension = file.name.split(".").pop()?.toLowerCase();
@@ -262,7 +262,8 @@ export const musicStore = createStore((setState, getState) => {
             flac: "FLAC",
             wav: "WAV",
             mp3: "MP3",
-          })[extension] || (/flac/i.test(file.type) ? "FLAC" : /wav/i.test(file.type) ? "WAV" : "MP3");
+            m4a: "M4A",
+          })[extension] || (/flac/i.test(file.type) ? "FLAC" : /wav/i.test(file.type) ? "WAV" : /mp4|m4a|aac/i.test(file.type) ? "M4A" : "MP3");
           const title = file.name.replace(/\.[^.]+$/, "") || file.name;
 
           return {
@@ -272,7 +273,7 @@ export const musicStore = createStore((setState, getState) => {
             artist: "Local audio",
             album: "Local files",
             duration: 0,
-            image: "https://via.placeholder.com/150",
+            image: "",
             url: URL.createObjectURL(file),
             audioQuality: {
               bitrate: 0,

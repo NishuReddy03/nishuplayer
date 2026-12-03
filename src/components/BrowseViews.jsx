@@ -172,8 +172,18 @@ export const MusicianDetailModal = ({ musician, onClose, onOpenAlbum, onPlay }) 
         <button type="button" className="detail-close" onClick={onClose} aria-label="Close musician profile">×</button>
         <div className="musician-hero">
           <CoverImage src={profile.image || musician.image} alt="" />
-          <div><p className="eyebrow">{profile.verified ? "VERIFIED ARTIST" : `${profile.source || musician.source || "INDEPENDENT"} ARTIST`}</p><h2>{profile.name || musician.name}</h2><p>{profile.genre || "Musician"} · {profile.source || musician.source || "Open music"}</p></div>
+          <div>
+            <p className="eyebrow">{profile.verified ? "VERIFIED ARTIST" : `${profile.source || musician.source || "INDEPENDENT"} ARTIST`}</p>
+            <h2>{profile.name || musician.name}</h2>
+            <p>{[profile.artistType, profile.area, profile.source || musician.source || "Open music"].filter(Boolean).join(" · ")}</p>
+            {profile.disambiguation && <p className="musician-disambiguation">{profile.disambiguation}</p>}
+          </div>
         </div>
+        {profile.bioTags?.length > 0 && (
+          <div className="musician-bio-tags" aria-label="Artist profile tags">
+            {profile.bioTags.slice(0, 8).map((tag) => <span key={tag}>{tag}</span>)}
+          </div>
+        )}
         <div className="detail-actions">
           <button type="button" className="primary-action" disabled={!tracks.length} onClick={() => onPlay(tracks)}>▶ Play Top Mix</button>
         </div>

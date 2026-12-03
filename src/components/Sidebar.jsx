@@ -44,7 +44,13 @@ const SearchIcon = ({ size = 24 }) => (
   </svg>
 );
 
-const Sidebar = ({ activeNav, setActiveNav, collapsed = false, onToggleCollapse }) => {
+const Sidebar = ({
+  activeNav,
+  setActiveNav,
+  collapsed = false,
+  onToggleCollapse,
+  onPickLocalFiles,
+}) => {
   const handleNavClick = (nav) => {
     setActiveNav(nav);
   };
@@ -94,6 +100,15 @@ const Sidebar = ({ activeNav, setActiveNav, collapsed = false, onToggleCollapse 
           ))}
         </ul>
       </div>
+      <button
+        type="button"
+        className="sidebar-local-files"
+        onClick={onPickLocalFiles}
+        title="Local High-Res Files"
+      >
+        <MusicIcon size={20} />
+        <span>Local High-Res Files</span>
+      </button>
     </div>
   );
 };

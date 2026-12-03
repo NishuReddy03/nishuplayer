@@ -6,6 +6,9 @@ const AUDIUS_DISCOVERY_URL = "https://api.audius.co";
 const AUDIUS_APP_NAME = "NishuPlayer";
 const AUDIUS_CONTENT_HOST = "https://v.monophonic.digital";
 const ARCHIVE_BASE = "https://archive.org";
+const MUSICBRAINZ_BASE = "https://musicbrainz.org/ws/2";
+// Browsers control User-Agent; deployments needing this identity require a server-side proxy.
+const MUSICBRAINZ_USER_AGENT = "NishuPlayer/1.0.0 (https://github.com/NishuReddy03/nishuplayer)";
 const PLACEHOLDER_IMAGE = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1 1'%3E%3C/svg%3E";
 
 const padDatePart = (value) => String(value).padStart(2, "0");
@@ -41,9 +44,13 @@ const styleTags = [
   "pop", "relaxing", "rock", "sad", "sleep", "workout",
 ];
 
-const fetchJson = async (url, timeout = 10000) => {
+const fetchJson = async (url, timeout = 10000, options = {}) => {
   try {
-    const response = await fetch(url, { signal: AbortSignal.timeout(timeout), cache: "no-store" });
+    const response = await fetch(url, {
+      ...options,
+      signal: AbortSignal.timeout(timeout),
+      cache: "no-store",
+    });
     if (!response.ok) {
       console.warn(`Music API request failed (${response.status}): ${url}`);
       return null;
@@ -271,6 +278,71 @@ const mapAudiusArtist = (artist) => ({
   verified: Boolean(artist.is_verified),
 });
 
+const mapMusicBrainzArtist = (artist) => {
+  const bioTags = (artist.tags || artist.bioTags || [])
+    .slice()
+    .sort((left, right) => (right.count || 0) - (left.count || 0))
+    .map((tag) => typeof tag === "string" ? tag : tag.name)
+    .filter(Boolean);
+  return {
+    id: `mb-${artist.id}`,
+    sourceId: String(artist.id || ""),
+    name: artist.name || "Unknown Artist",
+    image: "",
+    genre: bioTags[0] || artist.type || artist.genre || "MusicBrainz artist",
+    bioTags,
+    area: artist.area?.name || artist["begin-area"]?.name || "",
+    disambiguation: artist.disambiguation || "",
+    artistType: artist.type || "",
+    source: "MusicBrainz",
+    verified: false,
+  };
+};
+
+let musicBrainzRequestQueue = Promise.resolve();
+let lastMusicBrainzRequestAt = 0;
+const fetchMusicBrainzJson = (url) => {
+  const request = musicBrainzRequestQueue.then(async () => {
+    const delay = Math.max(0, 1000 - (Date.now() - lastMusicBrainzRequestAt));
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+    lastMusicBrainzRequestAt = Date.now();
+    return fetchJson(url, 10000, { headers: { "User-Agent": MUSICBRAINZ_USER_AGENT } });
+  });
+  musicBrainzRequestQueue = request.then(() => undefined, () => undefined);
+  return request;
+};
+
+const getMusicBrainzArtists = async (query, limit = 12) => {
+  if (!query.trim()) return [];
+  const params = new URLSearchParams({
+    query,
+    fmt: "json",
+    limit: String(limit),
+  });
+  const data = await fetchMusicBrainzJson(`${MUSICBRAINZ_BASE}/artist/?${params}`);
+  return (data?.artists || []).map(mapMusicBrainzArtist);
+};
+
+const getMusicBrainzReleaseGroups = async (artistId) => {
+  const releaseGroups = [];
+  let offset = 0;
+  while (true) {
+    const params = new URLSearchParams({
+      artist: artistId,
+      fmt: "json",
+      limit: "100",
+      offset: String(offset),
+    });
+    const data = await fetchMusicBrainzJson(`${MUSICBRAINZ_BASE}/release-group/?${params}`);
+    const page = data?.["release-groups"] || [];
+    releaseGroups.push(...page);
+    const count = Number(data?.count);
+    if (!page.length || page.length < 100 || (count > 0 && offset + page.length >= count)) break;
+    offset += page.length;
+  }
+  return releaseGroups;
+};
+
 const getJamendoArtists = async ({ limit = 20, query = "" } = {}) => {
   const params = new URLSearchParams({
     client_id: JAMENDO_CLIENT_ID,
@@ -351,7 +423,19 @@ export const getAlbumDetails = async (album) => {
     if (match) return getAlbumDetails({ ...value, ...match });
   }
   let tracks = [];
-  if (source === "jam" && sourceId) {
+  if (source === "mb" && sourceId) {
+    const query = [value.artist, value.title].filter(Boolean).join(" ");
+    const matchingTracks = await getProviderTracks({ query, limit: 40 });
+    const normalizedArtist = normalize(value.artist || "");
+    tracks = matchingTracks.filter((track) => {
+      const normalizedTrackArtist = normalize(track.artist);
+      return normalizedTrackArtist && (
+        !normalizedArtist
+        || normalizedTrackArtist.includes(normalizedArtist)
+        || normalizedArtist.includes(normalizedTrackArtist)
+      );
+    });
+  } else if (source === "jam" && sourceId) {
     const params = new URLSearchParams({
       client_id: JAMENDO_CLIENT_ID,
       format: "json",
@@ -379,9 +463,59 @@ export const getFeaturedMusicians = async ({ limit = 20 } = {}) => combineById(
   limit,
 );
 
+export const searchMusicians = async (query, limit = 12) => {
+  const search = String(query || "").trim();
+  if (!search) return [];
+  return combineById(await Promise.all([
+    getMusicBrainzArtists(search, limit),
+    getJamendoArtists({ limit, query: search }),
+    getAudiusArtists({ limit, query: search }),
+  ]), limit * 3);
+};
+
 export const getMusicianProfile = async (musician) => {
   const value = typeof musician === "string" ? { id: musician, name: musician } : musician || {};
   const [source, sourceId] = parseProviderId(value.id || "");
+  if (source === "mb" && sourceId) {
+    const artistUrl = `${MUSICBRAINZ_BASE}/artist/${encodeURIComponent(sourceId)}?${new URLSearchParams({
+      inc: "tags",
+      fmt: "json",
+    })}`;
+    const [artistData, releaseGroupsData, matchedTracks] = await Promise.all([
+      fetchMusicBrainzJson(artistUrl),
+      getMusicBrainzReleaseGroups(sourceId),
+      getProviderTracks({ query: value.name || "", limit: 40 }),
+    ]);
+    const artist = artistData?.id ? artistData : value;
+    const profile = mapMusicBrainzArtist(artist);
+    const normalizedArtist = normalize(profile.name);
+    const tracks = matchedTracks.filter((track) => {
+      const normalizedTrackArtist = normalize(track.artist);
+      return normalizedTrackArtist && (
+        normalizedTrackArtist.includes(normalizedArtist)
+        || normalizedArtist.includes(normalizedTrackArtist)
+      );
+    });
+    const albums = releaseGroupsData
+      .map((releaseGroup) => ({
+        id: `mb-${releaseGroup.id}`,
+        sourceId: String(releaseGroup.id || ""),
+        title: releaseGroup.title || "Untitled release",
+        artist: profile.name,
+        artistId: profile.id,
+        image: "",
+        releaseDate: releaseGroup["first-release-date"] || "",
+        releaseType: releaseGroup["primary-type"] || "Release",
+        source: "MusicBrainz",
+      }));
+    return {
+      ...value,
+      ...profile,
+      verified: false,
+      tracks,
+      albums,
+    };
+  }
   if (source === "jam" && sourceId) {
     const albumsParams = new URLSearchParams({
       client_id: JAMENDO_CLIENT_ID,
@@ -473,7 +607,12 @@ const getArchiveTracks = async ({ query, limit = 8, page = 0, newest = false } =
   return itemsWithMetadata.filter(Boolean).slice(0, limit);
 };
 
-const normalize = (value) => String(value || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+const normalize = (value) => String(value || "")
+  .normalize("NFKD")
+  .toLowerCase()
+  .replace(/\p{M}/gu, "")
+  .replace(/[^\p{L}\p{N}]+/gu, " ")
+  .trim();
 
 const relevanceScore = (song, language) => {
   const matches = languageQueries[language]?.matches || [];
@@ -657,12 +796,11 @@ export const searchSongs = (query, page = 0, limit = 20) => {
   return Promise.all([
     getProviderTracks({ query: search, limit, page }),
     getJamendoAlbums({ query: search, limit: 12 }),
-    getJamendoArtists({ query: search, limit: 12 }),
-    getAudiusArtists({ query: search, limit: 12 }),
-  ]).then(([tracks, jamendoAlbums, jamendoArtists, audiusArtists]) => ({
+    searchMusicians(search, 12),
+  ]).then(([tracks, jamendoAlbums, musicians]) => ({
     tracks,
     albums: combineById([jamendoAlbums], 12),
-    musicians: combineById([jamendoArtists, audiusArtists], 12),
+    musicians,
   }));
 };
 
