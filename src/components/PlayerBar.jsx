@@ -92,7 +92,7 @@ const PlayerBar = ({
     favoriteSongs,
     activeAudioQuality,
     togglePlayPause,
-    playNext,
+    skipTrack,
     playPrevious,
     setVolume,
     toggleShuffle,
@@ -328,7 +328,7 @@ const PlayerBar = ({
 
           <button
             className="control-btn"
-            onClick={playNext}
+            onClick={skipTrack}
             title="Next track"
           >
             <SkipNextIcon size={24} />
@@ -554,7 +554,7 @@ const PlayerBar = ({
                     <button type="button" className="play-pause-btn" onClick={togglePlayPause} aria-label={isPlaying ? "Pause" : "Play"}>
                       {isPlaying ? <PauseIcon /> : <PlayIcon />}
                     </button>
-                    <button type="button" className="control-btn" onClick={playNext} aria-label="Next track"><SkipNextIcon /></button>
+                    <button type="button" className="control-btn" onClick={skipTrack} aria-label="Next track"><SkipNextIcon /></button>
                   </div>
                 </>
               ) : (

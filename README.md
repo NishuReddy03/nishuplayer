@@ -6,7 +6,8 @@ A modern, feature-rich music player web application built with **React** and **W
 
 - 🎵 **High-Quality Audio Streaming** - Stream music with multiple quality options
 - 🔍 **Real-time Search** - Search and play music across open-music providers
-- 🆕 **Multi-Shelf Discovery** - Featured releases, latest songs, top charts, trending, mixes, and artists
+- 🆕 **Multi-Shelf Discovery** - Featured releases, daily 30-day latest songs, weekly charts, trending, mixes, and artists
+- 🎧 **Personalized Daily Discovery** - Local taste profile, time-of-day mixes, and artist/genre recommendations
 - 🎚️ **Equalizer** - Five-band EQ, presets, and live audio visualization
 - 🔀 **Shuffle Mode** - Randomize playback order
 - 🔁 **Repeat Mode** - Loop current song or queue

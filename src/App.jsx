@@ -5,6 +5,8 @@ import SearchArea from "./components/SearchArea.jsx";
 import PlayerBar from "./components/PlayerBar.jsx";
 import { useMusicStoreWithActions } from "./store";
 import { useAudio } from "./hooks/useAudio.js";
+import { getFeedDateKey } from "./api.js";
+import { getTimeOfDayMood } from "./taste.js";
 
 const App = () => {
   // Theme state
@@ -26,6 +28,17 @@ const App = () => {
   // Search state
   const [searchQuery, setSearchQuery] = React.useState("");
   const [activeFilter, setActiveFilter] = React.useState("All");
+  const [isTastePickerOpen, setIsTastePickerOpen] = React.useState(false);
+  const [feedRefreshKey, setFeedRefreshKey] = React.useState(0);
+  const feedDateRef = React.useRef(localStorage.getItem("nishu_feed_date"));
+  const hiddenAtRef = React.useRef(null);
+
+  const refreshHomeFeed = React.useCallback(() => {
+    const dateKey = getFeedDateKey();
+    localStorage.setItem("nishu_feed_date", dateKey);
+    feedDateRef.current = dateKey;
+    setFeedRefreshKey((key) => key + 1);
+  }, []);
 
   // Handle PWA installation prompt
   const [deferredPrompt, setDeferredPrompt] = React.useState(null);
@@ -54,6 +67,12 @@ const App = () => {
     newReleases,
     isTrendingLoading,
     isNewReleasesLoading,
+    madeForYouSongs,
+    becauseYouListenedSongs,
+    isMadeForYouLoading,
+    isBecauseYouListenedLoading,
+    tastePreferences,
+    tasteProfile,
     languageRefreshKey,
     freeMusicSongs,
     activeLanguage,
@@ -63,8 +82,10 @@ const App = () => {
     playSong,
     fetchTrending,
     fetchNewReleases,
+    fetchPersonalizedFeeds,
     fetchFreeMusic,
     setLanguage,
+    setTastePreferences,
   } = useMusicStoreWithActions();
 
   // Audio functionality
@@ -117,6 +138,43 @@ const App = () => {
     };
   }, []);
 
+  React.useEffect(() => {
+    const today = getFeedDateKey();
+    if (feedDateRef.current !== today) {
+      localStorage.setItem("nishu_feed_date", today);
+      feedDateRef.current = today;
+    }
+
+    const checkDate = () => {
+      if (getFeedDateKey() !== feedDateRef.current) refreshHomeFeed();
+    };
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        hiddenAtRef.current = Date.now();
+        return;
+      }
+
+      const awayFor = hiddenAtRef.current === null ? 0 : Date.now() - hiddenAtRef.current;
+      hiddenAtRef.current = null;
+      if (awayFor > 30 * 60 * 1000 || getFeedDateKey() !== feedDateRef.current) {
+        refreshHomeFeed();
+      }
+    };
+
+    const timer = window.setInterval(checkDate, 60 * 1000);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [refreshHomeFeed]);
+
+  React.useEffect(() => {
+    if (!tastePreferences.languages.length && !tastePreferences.vibes.length) {
+      setIsTastePickerOpen(true);
+    }
+  }, [tastePreferences.languages.length, tastePreferences.vibes.length]);
+
   // Handle install button click
   const handleInstallClick = async () => {
     if (!deferredPrompt) return;
@@ -168,7 +226,11 @@ const App = () => {
     } else if (activeNav === "free-music") {
       fetchFreeMusic();
     }
-  }, [activeNav, activeLanguage, languageRefreshKey, fetchTrending, fetchNewReleases, fetchFreeMusic]);
+  }, [activeNav, activeLanguage, languageRefreshKey, feedRefreshKey, fetchTrending, fetchNewReleases, fetchFreeMusic]);
+
+  React.useEffect(() => {
+    if (activeNav === "home") fetchPersonalizedFeeds();
+  }, [activeNav, tasteProfile, feedRefreshKey, fetchPersonalizedFeeds]);
 
   // Sync mobile audio blocked state
   React.useEffect(() => {
@@ -275,10 +337,43 @@ const App = () => {
 
   const renderHomeFeed = () => {
     const featuredSong = newReleases[0] || (isNewReleasesLoading ? null : trendingSongs[0]);
-    const artistSongs = [...newReleases, ...trendingSongs];
+    const artistSongs = [...newReleases, ...trendingSongs, ...madeForYouSongs];
+    const mood = getTimeOfDayMood();
+    const seedLabel = tasteProfile.seedTrack?.artist || tasteProfile.seedTrack?.title;
 
     return (
       <div className="home-feed">
+        <header className="home-feed-header">
+          <div>
+            <p className="eyebrow">DAILY DISCOVERY</p>
+            <h1>Made for your moment</h1>
+            <p>Fresh picks for {mood.toLowerCase()}.</p>
+          </div>
+          <div className="home-feed-actions">
+            <button type="button" className="refresh-feed-button" onClick={refreshHomeFeed}>
+              <span aria-hidden="true">↻</span>
+              Refresh Feed
+            </button>
+            <button
+              type="button"
+              className="personalize-taste-button"
+              onClick={() => setIsTastePickerOpen((open) => !open)}
+              aria-expanded={isTastePickerOpen}
+            >
+              Personalize Taste
+            </button>
+          </div>
+        </header>
+        {isTastePickerOpen && (
+          <TastePreferencePicker
+            preferences={tastePreferences}
+            onSave={(preferences) => {
+              setTastePreferences(preferences);
+              setIsTastePickerOpen(false);
+            }}
+            onClose={() => setIsTastePickerOpen(false)}
+          />
+        )}
         <section className="shelf-section spotlight-shelf" aria-label="Featured spotlight">
           <FeaturedSpotlight
             song={featuredSong}
@@ -286,6 +381,24 @@ const App = () => {
             onPlay={(song) => playSong(song, newReleases)}
           />
         </section>
+        <TrackCarousel
+          title={`Made For You — ${mood}`}
+          subtitle="A daily mix shaped by your listening and favorite vibes"
+          songs={madeForYouSongs}
+          loading={isMadeForYouLoading}
+          onPlay={(song) => playSong(song, madeForYouSongs)}
+          sectionId="made-for-you-shelf"
+          sectionClassName="personalized-shelf"
+        />
+        <TrackCarousel
+          title={seedLabel ? `Because You Listened to ${seedLabel}` : "Because You Might Like"}
+          subtitle={seedLabel ? "More sounds connected to your favorites" : "Popular open-music picks to get started"}
+          songs={becauseYouListenedSongs}
+          loading={isBecauseYouListenedLoading}
+          onPlay={(song) => playSong(song, becauseYouListenedSongs)}
+          sectionId="because-you-listened-shelf"
+          sectionClassName="personalized-shelf"
+        />
         <TrackCarousel
           title="New Releases"
           subtitle="The latest tracks, fresh from the studios"
@@ -518,8 +631,77 @@ const FeaturedSpotlight = ({ song, loading, onPlay }) => {
   );
 };
 
-const TrackCarousel = ({ title, subtitle, songs, loading, onPlay, sectionId }) => (
-  <section className="shelf-section" id={sectionId}>
+const TASTE_LANGUAGE_OPTIONS = ["English", "Hindi", "Telugu", "Punjabi", "Tamil"];
+const TASTE_VIBE_OPTIONS = ["Electronic", "Hip-Hop", "Chill", "Instrumental", "Workout", "Focus"];
+
+const TastePreferencePicker = ({ preferences, onSave, onClose }) => {
+  const [draft, setDraft] = React.useState(preferences);
+  const languageKey = preferences.languages.join("|");
+  const vibeKey = preferences.vibes.join("|");
+  const selectedCount = draft.languages.length + draft.vibes.length;
+
+  React.useEffect(() => {
+    setDraft(preferences);
+  }, [languageKey, vibeKey]);
+
+  const toggleOption = (kind, option) => {
+    setDraft((current) => {
+      const selected = current[kind];
+      const next = selected.includes(option)
+        ? selected.filter((item) => item !== option)
+        : selected.length + current[kind === "languages" ? "vibes" : "languages"].length < 3
+          ? [...selected, option]
+          : selected;
+      return { ...current, [kind]: next };
+    });
+  };
+
+  const renderOptions = (kind, options) => (
+    <div className="taste-chip-list" role="group" aria-label={kind === "languages" ? "Favorite languages" : "Favorite vibes"}>
+      {options.map((option) => {
+        const selected = draft[kind].includes(option);
+        const disabled = !selected && selectedCount >= 3;
+        return (
+          <button
+            type="button"
+            className={`taste-chip ${selected ? "selected" : ""}`}
+            key={option}
+            aria-pressed={selected}
+            disabled={disabled}
+            onClick={() => toggleOption(kind, option)}
+          >
+            {option}
+          </button>
+        );
+      })}
+    </div>
+  );
+
+  return (
+    <section className="taste-preference-panel" aria-label="Personalize your music taste">
+      <div className="taste-preference-heading">
+        <div>
+          <h2>Personalize your taste</h2>
+          <p>Choose two or three favorites. Your profile stays on this device.</p>
+        </div>
+        <button type="button" className="taste-panel-close" onClick={onClose} aria-label="Close taste preferences">×</button>
+      </div>
+      <p className="taste-option-label">Languages</p>
+      {renderOptions("languages", TASTE_LANGUAGE_OPTIONS)}
+      <p className="taste-option-label">Vibes</p>
+      {renderOptions("vibes", TASTE_VIBE_OPTIONS)}
+      <div className="taste-preference-footer">
+        <span>{selectedCount} of 3 selected</span>
+        <button type="button" onClick={() => onSave(draft)} disabled={selectedCount < 2}>
+          Save preferences
+        </button>
+      </div>
+    </section>
+  );
+};
+
+const TrackCarousel = ({ title, subtitle, songs, loading, onPlay, sectionId, sectionClassName = "" }) => (
+  <section className={`shelf-section ${sectionClassName}`} id={sectionId}>
     <div className="shelf-heading">
       <div>
         <h2>{title}</h2>
@@ -535,6 +717,8 @@ const TrackCarousel = ({ title, subtitle, songs, loading, onPlay, sectionId }) =
             type="button"
             className="track-tile"
             key={song.id}
+            data-track-id={song.id}
+            data-release-date={song.releaseDate || ""}
             onClick={() => onPlay(song)}
           >
             <span className="track-tile-art">

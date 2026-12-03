@@ -1,8 +1,30 @@
 // Music Player Store with Zustand-like pattern
 import React from "react";
+import { buildTasteProfile, normalizeTastePreferences } from "./taste.js";
 
 let trendingRequestId = 0;
 let newReleasesRequestId = 0;
+let personalizedRequestId = 0;
+
+const readStoredValue = (key, fallback) => {
+  try {
+    const stored = localStorage.getItem(key);
+    return stored ? JSON.parse(stored) : fallback;
+  } catch (error) {
+    console.warn(`Could not read local music preference "${key}":`, error);
+    return fallback;
+  }
+};
+
+const readStoredArray = (key) => {
+  const value = readStoredValue(key, []);
+  return Array.isArray(value) ? value : [];
+};
+
+const readStoredObject = (key) => {
+  const value = readStoredValue(key, {});
+  return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+};
 
 const createStore = (initializer) => {
   let state = undefined;
@@ -30,8 +52,33 @@ const createStore = (initializer) => {
 };
 
 export const musicStore = createStore((setState, getState) => {
-  const favoriteSongs = JSON.parse(localStorage.getItem("nishu_favorites") || "[]");
-  const history = JSON.parse(localStorage.getItem("nishu_history") || "[]");
+  const favoriteSongs = readStoredArray("nishu_favorites");
+  const history = readStoredArray("nishu_history");
+  const skippedTracks = readStoredArray("nishu_skipped_tracks");
+  const playCounts = readStoredObject("nishu_play_counts");
+  const recentPlayIds = readStoredArray("nishu_recent_play_ids");
+  const savedTasteProfile = readStoredObject("nishu_taste_profile");
+  const tastePreferences = normalizeTastePreferences(savedTasteProfile.preferences);
+  const persistTasteProfile = (values) => {
+    const profile = buildTasteProfile({
+      favoriteSongs: (values.favoriteSongs || []).filter((song) => !song.local),
+      history: (values.history || []).filter((song) => !song.local),
+      skippedTracks: (values.skippedTracks || []).filter((song) => !song.local),
+      playCounts: values.playCounts || {},
+      recentPlayIds: values.recentPlayIds || [],
+      preferences: values.tastePreferences || {},
+    });
+    localStorage.setItem("nishu_taste_profile", JSON.stringify(profile));
+    return profile;
+  };
+  const tasteProfile = persistTasteProfile({
+    favoriteSongs,
+    history,
+    skippedTracks,
+    playCounts,
+    recentPlayIds,
+    tastePreferences,
+  });
 
   return {
     currentSong: null,
@@ -46,10 +93,19 @@ export const musicStore = createStore((setState, getState) => {
     autoplay: true,
     favoriteSongs: Array.isArray(favoriteSongs) ? favoriteSongs : [],
     history: Array.isArray(history) ? history : [],
+    skippedTracks,
+    playCounts,
+    recentPlayIds,
+    tastePreferences,
+    tasteProfile,
     trendingSongs: [],
     newReleases: [],
+    madeForYouSongs: [],
+    becauseYouListenedSongs: [],
     isTrendingLoading: false,
     isNewReleasesLoading: false,
+    isMadeForYouLoading: false,
+    isBecauseYouListenedLoading: false,
     languageRefreshKey: 0,
     freeMusicSongs: [],
     activeLanguage: "all",
@@ -63,7 +119,21 @@ export const musicStore = createStore((setState, getState) => {
       setState((state) => {
         // Add to history
         const newHistory = [song, ...state.history.filter((s) => s.id !== song.id)].slice(0, 50);
+        const nextPlayCounts = song.local
+          ? state.playCounts
+          : { ...state.playCounts, [song.id]: (state.playCounts[song.id] || 0) + 1 };
+        const nextRecentPlayIds = song.local
+          ? state.recentPlayIds
+          : [song.id, ...state.recentPlayIds].slice(0, 50);
         localStorage.setItem("nishu_history", JSON.stringify(newHistory.filter((item) => !item.local)));
+        localStorage.setItem("nishu_play_counts", JSON.stringify(nextPlayCounts));
+        localStorage.setItem("nishu_recent_play_ids", JSON.stringify(nextRecentPlayIds));
+        const tasteProfile = persistTasteProfile({
+          ...state,
+          history: newHistory,
+          playCounts: nextPlayCounts,
+          recentPlayIds: nextRecentPlayIds,
+        });
 
         return {
           currentSong: song,
@@ -72,6 +142,9 @@ export const musicStore = createStore((setState, getState) => {
           isPlaying: true,
           progress: 0,
           history: newHistory,
+          playCounts: nextPlayCounts,
+          recentPlayIds: nextRecentPlayIds,
+          tasteProfile,
         };
       });
     },
@@ -126,6 +199,25 @@ export const musicStore = createStore((setState, getState) => {
         // End of queue
         setState({ isPlaying: false, progress: 0 });
       }
+    },
+
+    // Action: Record an early manual skip before advancing
+    skipTrack: () => {
+      const state = getState();
+      const { currentSong, progress } = state;
+      if (currentSong?.duration > 0 && progress * currentSong.duration < 10) {
+        const skippedTracks = [
+          currentSong,
+          ...state.skippedTracks.filter((song) => song.id !== currentSong.id),
+        ].slice(0, 50);
+        localStorage.setItem(
+          "nishu_skipped_tracks",
+          JSON.stringify(skippedTracks.filter((song) => !song.local)),
+        );
+        const tasteProfile = persistTasteProfile({ ...state, skippedTracks });
+        setState({ skippedTracks, tasteProfile });
+      }
+      return getState().playNext();
     },
 
     // Action: Play local audio files selected by the user
@@ -230,7 +322,8 @@ export const musicStore = createStore((setState, getState) => {
           : [...state.favoriteSongs, song];
 
         localStorage.setItem("nishu_favorites", JSON.stringify(newFavorites.filter((item) => !item.local)));
-        return { favoriteSongs: newFavorites };
+        const tasteProfile = persistTasteProfile({ ...state, favoriteSongs: newFavorites });
+        return { favoriteSongs: newFavorites, tasteProfile };
       });
     },
 
@@ -273,6 +366,43 @@ export const musicStore = createStore((setState, getState) => {
       }
     },
 
+    // Action: Fetch both personal recommendation shelves
+    fetchPersonalizedFeeds: async () => {
+      const requestId = ++personalizedRequestId;
+      const profile = getState().tasteProfile;
+      setState({
+        madeForYouSongs: [],
+        becauseYouListenedSongs: [],
+        isMadeForYouLoading: true,
+        isBecauseYouListenedLoading: true,
+      });
+      try {
+        const { getMadeForYou, getBecauseYouListened } = await import("./api");
+        const [madeForYouSongs, becauseYouListenedSongs] = await Promise.all([
+          getMadeForYou(profile),
+          getBecauseYouListened(profile),
+        ]);
+        if (requestId === personalizedRequestId) {
+          setState({
+            madeForYouSongs,
+            becauseYouListenedSongs,
+            isMadeForYouLoading: false,
+            isBecauseYouListenedLoading: false,
+          });
+        }
+      } catch (error) {
+        console.error("Fetch personalized music failed:", error);
+        if (requestId === personalizedRequestId) {
+          setState({
+            madeForYouSongs: [],
+            becauseYouListenedSongs: [],
+            isMadeForYouLoading: false,
+            isBecauseYouListenedLoading: false,
+          });
+        }
+      }
+    },
+
     // Action: Fetch free music (Jamendo)
     fetchFreeMusic: async () => {
       try {
@@ -288,14 +418,51 @@ export const musicStore = createStore((setState, getState) => {
     setLanguage: (lang, activeNav) => {
       trendingRequestId += 1;
       newReleasesRequestId += 1;
+      const state = getState();
+      const languageLabels = {
+        english: "English",
+        hindi: "Hindi",
+        telugu: "Telugu",
+        punjabi: "Punjabi",
+        tamil: "Tamil",
+      };
+      const selectedLanguage = languageLabels[String(lang).toLowerCase()];
+      const nextTastePreferences = selectedLanguage
+        ? normalizeTastePreferences({
+          ...state.tastePreferences,
+          languages: [
+            selectedLanguage,
+            ...state.tastePreferences.languages.filter((language) => language !== selectedLanguage),
+          ],
+        })
+        : state.tastePreferences;
+      const tasteProfile = persistTasteProfile({
+        ...state,
+        tastePreferences: nextTastePreferences,
+      });
       setState((state) => ({
         activeLanguage: lang,
         languageRefreshKey: state.languageRefreshKey + 1,
+        tastePreferences: nextTastePreferences,
+        tasteProfile,
         trendingSongs: [],
         newReleases: [],
         isTrendingLoading: activeNav === "home" || activeNav === "trending",
         isNewReleasesLoading: activeNav === "new-releases",
       }));
+    },
+
+    // Action: Save local, privacy-first language and vibe choices
+    setTastePreferences: (preferences) => {
+      const state = getState();
+      const tastePreferences = normalizeTastePreferences(preferences);
+      const tasteProfile = persistTasteProfile({ ...state, tastePreferences });
+      setState({
+        tastePreferences,
+        tasteProfile,
+        madeForYouSongs: [],
+        becauseYouListenedSongs: [],
+      });
     },
 
     // Action: Load more search results
@@ -343,6 +510,7 @@ export const useMusicStoreWithActions = () => {
     playSong: s.playSong,
     playLocalFiles: s.playLocalFiles,
     playNext: s.playNext,
+    skipTrack: s.skipTrack,
     playPrevious: s.playPrevious,
     togglePlayPause: s.togglePlayPause,
     pausePlayback: s.pausePlayback,
@@ -356,8 +524,10 @@ export const useMusicStoreWithActions = () => {
     toggleFavorite: s.toggleFavorite,
     fetchTrending: s.fetchTrending,
     fetchNewReleases: s.fetchNewReleases,
+    fetchPersonalizedFeeds: s.fetchPersonalizedFeeds,
     fetchFreeMusic: s.fetchFreeMusic,
     setLanguage: s.setLanguage,
+    setTastePreferences: s.setTastePreferences,
     loadMoreSearchResults: s.loadMoreSearchResults,
     resetSearchPage: s.resetSearchPage,
   }));

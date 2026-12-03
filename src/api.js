@@ -1,3 +1,5 @@
+import { getTimeOfDayMood } from "./taste.js";
+
 const JAMENDO_BASE = "https://api.jamendo.com/v3.0";
 const JAMENDO_CLIENT_ID = import.meta.env.VITE_JAMENDO_CLIENT_ID || "56d30c95";
 const AUDIUS_DISCOVERY_URL = "https://api.audius.co";
@@ -5,6 +7,26 @@ const AUDIUS_APP_NAME = "NishuPlayer";
 const AUDIUS_CONTENT_HOST = "https://v.monophonic.digital";
 const ARCHIVE_BASE = "https://archive.org";
 const PLACEHOLDER_IMAGE = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1 1'%3E%3C/svg%3E";
+
+const padDatePart = (value) => String(value).padStart(2, "0");
+
+export const getFeedDateKey = (date = new Date()) => (
+  `${date.getFullYear()}-${padDatePart(date.getMonth() + 1)}-${padDatePart(date.getDate())}`
+);
+
+const getRollingReleaseWindow = (date = new Date()) => {
+  const start = new Date(date);
+  start.setDate(start.getDate() - 30);
+  return {
+    start: getFeedDateKey(start),
+    end: getFeedDateKey(date),
+  };
+};
+
+const isInReleaseWindow = (song, window) => {
+  const releaseDate = String(song.releaseDate || "").slice(0, 10);
+  return releaseDate >= window.start && releaseDate <= window.end;
+};
 
 const languageQueries = {
   hindi: { search: "hindi", matches: ["hindi", "bollywood", "hindustani"] },
@@ -21,7 +43,7 @@ const styleTags = [
 
 const fetchJson = async (url, timeout = 10000) => {
   try {
-    const response = await fetch(url, { signal: AbortSignal.timeout(timeout) });
+    const response = await fetch(url, { signal: AbortSignal.timeout(timeout), cache: "no-store" });
     if (!response.ok) {
       console.warn(`Music API request failed (${response.status}): ${url}`);
       return null;
@@ -65,6 +87,8 @@ const getJamendoTracks = async ({
   fuzzytags = [],
   language = "",
   order = "popularity_total_desc",
+  datebetween = "",
+  type = "",
   limit = 20,
   page = 0,
 } = {}) => {
@@ -81,6 +105,8 @@ const getJamendoTracks = async ({
   if (search) params.set("search", search);
   if (language) params.set("lang", language);
   if (fuzzytags.length) params.set("fuzzytags", fuzzytags.join(" "));
+  if (datebetween) params.set("datebetween", datebetween);
+  if (type) params.set("type", type);
 
   const data = await fetchJson(`${JAMENDO_BASE}/tracks/?${params}`);
   if (data?.headers?.status !== "success") {
@@ -147,6 +173,7 @@ const getAudiusTracks = async ({
   endpoint = "/v1/tracks/trending",
   query = "",
   sortMethod = "",
+  time = "",
   limit = 20,
   page = 0,
 } = {}) => {
@@ -160,6 +187,7 @@ const getAudiusTracks = async ({
   });
   if (query) params.set("query", query);
   if (sortMethod) params.set("sort_method", sortMethod);
+  if (time) params.set("time", time);
   const data = await fetchJson(`${host}${endpoint}?${params}`);
   return (data?.data || [])
     .map((track) => mapAudiusTrack(track, host))
@@ -261,17 +289,42 @@ const archiveLanguageQuery = (language) => (
   `(${language} songs OR ${language} music) AND mediatype:(audio) AND format:(MP3)`
 );
 
+const getWeeklyRiserRequests = ({ language = "", limit = 20, page = 0 } = {}) => [
+  getAudiusTracks({
+    endpoint: "/v1/tracks/trending",
+    time: "week",
+    limit,
+    page,
+  }),
+  getJamendoTracks({ language, order: "listens_week_desc", limit, page }),
+  getJamendoTracks({ language, order: "buzzrate_desc", limit, page }),
+];
+
 const getLanguageTracks = async (language, { newest = false, limit = 20, page = 0 } = {}) => {
   const languageKey = language.toLowerCase();
-  if (languageKey === "all") {
-    return getProviderTracks({ limit, page, newest });
-  }
-
+  const releaseWindow = getRollingReleaseWindow();
+  const releaseOptions = newest
+    ? {
+      datebetween: `${releaseWindow.start}_${releaseWindow.end}`,
+      type: "single albumtrack",
+    }
+    : {};
   const order = newest ? "releasedate_desc" : "popularity_week";
   const audiusSortMethod = newest ? "recent" : "";
+  const weeklyRequests = newest
+    ? []
+    : getWeeklyRiserRequests({
+      language: languageKey === "english" ? "en" : "",
+      limit,
+      page,
+    });
+
+  if (languageKey === "all" && !newest) {
+    return combineSongs(await Promise.all(weeklyRequests), limit);
+  }
+
   const requests = languageKey === "english"
     ? [
-      getAudiusTracks({ endpoint: "/v1/tracks/trending", limit, page }),
       getAudiusTracks({
         endpoint: "/v1/tracks/search",
         query: "english music",
@@ -279,9 +332,21 @@ const getLanguageTracks = async (language, { newest = false, limit = 20, page = 
         limit,
         page,
       }),
-      getJamendoTracks({ language: "en", order, limit, page }),
+      getJamendoTracks({ language: "en", order, limit, page, ...releaseOptions }),
     ]
     : (() => {
+      if (languageKey === "all") {
+        return [
+          getJamendoTracks({ order, limit, page, ...releaseOptions }),
+          getAudiusTracks({
+            endpoint: "/v1/tracks/search",
+            query: newest ? "music" : "",
+            sortMethod: audiusSortMethod,
+            limit,
+            page,
+          }),
+        ];
+      }
       const { search } = languageQueries[languageKey] || languageQueries.hindi;
       return [
         getAudiusTracks({
@@ -298,21 +363,35 @@ const getLanguageTracks = async (language, { newest = false, limit = 20, page = 
           limit,
           page,
         }),
-        getJamendoTracks({ search, order, limit, page }),
-        getJamendoTracks({ fuzzytags: [search, "indian"], order, limit, page }),
+        getJamendoTracks({ search, order, limit, page, ...releaseOptions }),
+        getJamendoTracks({ fuzzytags: [search, "indian"], order, limit, page, ...releaseOptions }),
         getArchiveTracks({ query: archiveLanguageQuery(search), limit: 8, page, newest }),
       ];
     })();
 
-  return combineSongs(await Promise.all(requests), limit, languageKey, newest);
+  const songs = combineSongs(
+    await Promise.all([...requests, ...weeklyRequests]),
+    limit,
+    languageKey,
+    newest,
+  );
+  return newest ? songs.filter((song) => isInReleaseWindow(song, releaseWindow)) : songs;
 };
 
 const getProviderTracks = async ({ query = "", limit = 20, page = 0, newest = false }) => {
+  const releaseWindow = getRollingReleaseWindow();
+  const releaseOptions = newest
+    ? {
+      datebetween: `${releaseWindow.start}_${releaseWindow.end}`,
+      type: "single albumtrack",
+    }
+    : {};
   const [jamendo, audius, archive] = await Promise.all([
     getJamendoTracks({
       search: query,
       fuzzytags: styleTags.filter((tag) => query.toLowerCase().includes(tag)),
       order: newest ? "releasedate_desc" : "popularity_total_desc",
+      ...releaseOptions,
       limit,
       page,
     }),
@@ -320,6 +399,7 @@ const getProviderTracks = async ({ query = "", limit = 20, page = 0, newest = fa
       endpoint: query || newest ? "/v1/tracks/search" : "/v1/tracks/trending",
       query: query || (newest ? "music" : ""),
       sortMethod: newest ? "recent" : "",
+      time: newest || query ? "" : "week",
       limit,
       page,
     }),
@@ -334,7 +414,10 @@ const getProviderTracks = async ({ query = "", limit = 20, page = 0, newest = fa
         newest,
       }),
   ]);
-  return combineSongs([jamendo, audius, archive], limit, "", newest);
+  const songs = combineSongs([jamendo, audius, archive], limit, "", newest);
+  return newest
+    ? songs.filter((song) => isInReleaseWindow(song, releaseWindow))
+    : songs;
 };
 
 export const getFreeMusic = (limit = 30) => getProviderTracks({
@@ -353,4 +436,76 @@ export const getNewReleases = (language = "hindi") => getLanguageTracks(language
 export const getSongSuggestions = async (songId) => {
   const songs = await getProviderTracks({ limit: 10 });
   return songs.filter((song) => song.id !== songId);
+};
+
+const moodSearchTerms = {
+  "Morning Energy": "upbeat energy pop",
+  "Afternoon Focus": "instrumental focus",
+  "Evening Unwind": "chill ambient relaxing",
+  "Late Night Bass": "deep bass electronic",
+};
+
+const getProfileNames = (entries = [], limit = 3) => entries
+  .slice(0, limit)
+  .map((entry) => typeof entry === "string" ? entry : entry?.name)
+  .filter(Boolean);
+
+const filterFreshRecommendations = (songs, profile, limit) => {
+  const excludedIds = new Set([
+    ...(profile.recentPlayIds || []).slice(0, 10),
+    ...(profile.skippedTrackIds || []),
+  ]);
+  return combineSongs([songs], songs.length)
+    .filter((song) => !excludedIds.has(song.id))
+    .slice(0, limit);
+};
+
+const getTasteQueryTracks = async (queries, profile, limit) => {
+  const language = String(profile.dominantLanguage || profile.preferences?.languages?.[0] || "").toLowerCase();
+  const jamendoLanguage = language === "english" || language === "en" ? "en" : "";
+  const normalizedQueries = [...new Set(queries.map((query) => query.trim()).filter(Boolean))].slice(0, 3);
+  const requests = normalizedQueries.flatMap((query) => {
+    const matchingTags = styleTags.filter((tag) => query.toLowerCase().includes(tag));
+    return [
+      getAudiusTracks({ endpoint: "/v1/tracks/search", query, limit }),
+      getJamendoTracks({ search: query, language: jamendoLanguage, limit }),
+      ...(matchingTags.length
+        ? [getJamendoTracks({ fuzzytags: matchingTags, language: jamendoLanguage, limit })]
+        : []),
+    ];
+  });
+  const collections = await Promise.all(requests);
+  return filterFreshRecommendations(collections.flat(), profile, limit);
+};
+
+export const getMadeForYou = async (profile = {}, limit = 20) => {
+  const mood = getTimeOfDayMood();
+  const artists = getProfileNames(profile.topArtists, 2);
+  const genres = getProfileNames(profile.topGenres, 2);
+  const vibes = profile.preferences?.vibes || [];
+  const languages = profile.preferences?.languages || [];
+  const languageQuery = languages[0] ? `${languages[0]} music` : "";
+  const moodQuery = [moodSearchTerms[mood], vibes[0]].filter(Boolean).join(" ");
+  const queries = [
+    moodQuery || moodSearchTerms[mood] || moodSearchTerms["Evening Unwind"],
+    [artists[0], genres[0] || languageQuery].filter(Boolean).join(" "),
+    [artists[1], genres[1] || vibes[1] || languageQuery].filter(Boolean).join(" "),
+  ];
+  return getTasteQueryTracks(queries, profile, limit);
+};
+
+export const getBecauseYouListened = async (profile = {}, limit = 20) => {
+  const seed = profile.seedTrack;
+  if (!seed) {
+    const fallback = await getTrending(profile.dominantLanguage || "all");
+    return filterFreshRecommendations(fallback, profile, limit);
+  }
+
+  const tags = Array.isArray(seed.tags) ? seed.tags : [];
+  const queries = [seed.artist, ...tags.slice(0, 2), seed.album].filter(Boolean);
+  const tracks = await getTasteQueryTracks(queries, profile, limit);
+  if (tracks.length) return tracks;
+
+  const fallback = await getTrending(profile.dominantLanguage || "all");
+  return filterFreshRecommendations(fallback, profile, limit);
 };
