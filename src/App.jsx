@@ -47,6 +47,7 @@ const App = () => {
     currentSong,
     isPlaying,
     volume,
+    playbackRate,
     progress,
     favoriteSongs,
     history,
@@ -75,6 +76,13 @@ const App = () => {
     isMobile,
     isMobileAudioBlocked,
     userInteracted,
+    analyserNode,
+    eqPreset,
+    eqPresets,
+    eqGains,
+    eqLabels,
+    setEqBand,
+    setEqPreset,
   } = useAudio();
 
   // Apply theme
@@ -175,6 +183,10 @@ const App = () => {
   React.useEffect(() => {
     setAudioVolume(volume);
   }, [volume, setAudioVolume]);
+
+  React.useEffect(() => {
+    if (audioRef.current) audioRef.current.playbackRate = playbackRate;
+  }, [audioRef, playbackRate, currentSong]);
 
   // Handle progress updates from audio element
   const handleAudioProgress = React.useCallback(() => {
@@ -392,7 +404,15 @@ const App = () => {
       )}
 
       <div className="player-area">
-        <PlayerBar />
+        <PlayerBar
+          analyserNode={analyserNode}
+          eqPreset={eqPreset}
+          eqPresets={eqPresets}
+          eqGains={eqGains}
+          eqLabels={eqLabels}
+          setEqBand={setEqBand}
+          setEqPreset={setEqPreset}
+        />
       </div>
     </div>
   );
@@ -453,6 +473,9 @@ const SongListView = ({ title, songs, onPlay }) => {
                 <div className="song-info-card">
                   <h3 className="song-title-card text-ellipsis">{song.title}</h3>
                   <p className="song-artist-card text-ellipsis">{song.artist}</p>
+                  <span className="song-source-badge">
+                    {song.source || (song.local ? "Local" : song.id?.startsWith("jam-") ? "Jamendo" : "JioSaavn")}
+                  </span>
                 </div>
               </div>
             ))}

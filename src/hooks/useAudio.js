@@ -1,18 +1,37 @@
 import React from "react";
 
+export const EQ_PRESETS = {
+  Flat: [0, 0, 0, 0, 0],
+  "Extreme Bass": [8, 7, 1, 0, 0],
+  "Club / EDM": [5, 4, 0, 3, 4],
+  "Vocal Clarity": [-3, -1, 2, 4, 2],
+  "Studio Hi-Fi": [1, 1, 0, 1, 2],
+};
+
+const EQ_FREQUENCIES = [60, 150, 1000, 4000, 12000];
+const EQ_LABELS = [
+  "60 Hz Sub-Bass",
+  "150 Hz Bass Boost",
+  "1 kHz Mid",
+  "4 kHz Presence",
+  "12 kHz Brilliance",
+];
+
 export const useAudio = () => {
   const audioRef = React.useRef(null);
   const audioContextRef = React.useRef(null);
   const gainNodeRef = React.useRef(null);
   const sourceNodeRef = React.useRef(null);
-  const bassNodeRef = React.useRef(null);
-  const trebleNodeRef = React.useRef(null);
+  const eqNodesRef = React.useRef([]);
+  const analyserNodeRef = React.useRef(null);
   const compressorNodeRef = React.useRef(null);
 
   const [isAudioContextReady, setIsAudioContextReady] = React.useState(false);
   const [isMobileAudioBlocked, setIsMobileAudioBlocked] = React.useState(false);
   const [userInteracted, setUserInteracted] = React.useState(false);
   const [isUsingWebAudio, setIsUsingWebAudio] = React.useState(false);
+  const [eqPreset, setEqPresetState] = React.useState("Flat");
+  const [eqGains, setEqGains] = React.useState(EQ_PRESETS.Flat);
 
   // Detect mobile devices - improved detection
   const isMobile = React.useMemo(() => {
@@ -29,12 +48,12 @@ export const useAudio = () => {
   const connectAudioSource = React.useCallback(() => {
     const audio = audioRef.current;
     const context = audioContextRef.current;
-    if (!audio || !context || context.state !== "running" || !bassNodeRef.current || sourceNodeRef.current) return;
+    if (!audio || !context || context.state !== "running" || !eqNodesRef.current[0] || sourceNodeRef.current) return;
 
     try {
       sourceNodeRef.current = context.createMediaElementSource(audio);
-      sourceNodeRef.current.connect(bassNodeRef.current);
-      gainNodeRef.current.gain.value = audio.volume;
+      sourceNodeRef.current.connect(eqNodesRef.current[0]);
+      gainNodeRef.current.gain.value = audio.volume * 0.7079;
       audio.volume = 1;
     } catch (error) {
       console.warn("Web Audio connection failed; using native audio playback.", error);
@@ -55,26 +74,34 @@ export const useAudio = () => {
 
       audioContextRef.current = new AudioContextClass();
       gainNodeRef.current = audioContextRef.current.createGain();
-      bassNodeRef.current = audioContextRef.current.createBiquadFilter();
-      bassNodeRef.current.type = "lowshelf";
-      bassNodeRef.current.frequency.value = 150;
-      bassNodeRef.current.gain.value = 3;
+      eqNodesRef.current = EQ_FREQUENCIES.map((frequency, index) => {
+        const filter = audioContextRef.current.createBiquadFilter();
+        filter.type = index === 0 ? "lowshelf" : index === 4 ? "highshelf" : "peaking";
+        filter.frequency.value = frequency;
+        if (filter.type === "peaking") filter.Q.value = 0.8;
+        return filter;
+      });
 
-      trebleNodeRef.current = audioContextRef.current.createBiquadFilter();
-      trebleNodeRef.current.type = "highshelf";
-      trebleNodeRef.current.frequency.value = 4000;
+      analyserNodeRef.current = audioContextRef.current.createAnalyser();
+      analyserNodeRef.current.fftSize = 2048;
+      analyserNodeRef.current.smoothingTimeConstant = 0.82;
 
       compressorNodeRef.current = audioContextRef.current.createDynamicsCompressor();
-      compressorNodeRef.current.threshold.value = -12;
-      compressorNodeRef.current.knee.value = 6;
-      compressorNodeRef.current.ratio.value = 8;
+      compressorNodeRef.current.threshold.value = -3;
+      compressorNodeRef.current.knee.value = 12;
+      compressorNodeRef.current.ratio.value = 12;
       compressorNodeRef.current.attack.value = 0.003;
-      compressorNodeRef.current.release.value = 0.2;
+      compressorNodeRef.current.release.value = 0.18;
 
-      bassNodeRef.current.connect(trebleNodeRef.current);
-      trebleNodeRef.current.connect(compressorNodeRef.current);
+      eqNodesRef.current.forEach((node, index) => {
+        node.gain.value = EQ_PRESETS.Flat[index];
+        if (index < eqNodesRef.current.length - 1) node.connect(eqNodesRef.current[index + 1]);
+      });
+      eqNodesRef.current[eqNodesRef.current.length - 1].connect(analyserNodeRef.current);
+      analyserNodeRef.current.connect(compressorNodeRef.current);
       compressorNodeRef.current.connect(gainNodeRef.current);
       gainNodeRef.current.connect(audioContextRef.current.destination);
+      gainNodeRef.current.gain.value = 0.7079;
 
       setIsUsingWebAudio(true);
       return true;
@@ -84,6 +111,28 @@ export const useAudio = () => {
       return false;
     }
   }, [connectAudioSource]);
+
+  const setEqBand = React.useCallback((index, gain) => {
+    if (index < 0 || index >= EQ_FREQUENCIES.length) return;
+    const clampedGain = Math.max(-12, Math.min(12, Number(gain) || 0));
+    const node = eqNodesRef.current[index];
+    if (node && audioContextRef.current) {
+      node.gain.setTargetAtTime(clampedGain, audioContextRef.current.currentTime, 0.025);
+    }
+    setEqGains((current) => current.map((value, band) => band === index ? clampedGain : value));
+    setEqPresetState("Custom");
+  }, []);
+
+  const setEqPreset = React.useCallback((presetName) => {
+    const preset = EQ_PRESETS[presetName];
+    if (!preset) return;
+    const now = audioContextRef.current?.currentTime || 0;
+    eqNodesRef.current.forEach((node, index) => {
+      node.gain.setTargetAtTime(preset[index], now, 0.04);
+    });
+    setEqGains(preset);
+    setEqPresetState(presetName);
+  }, []);
 
   // Resume AudioContext on user interaction
   const resumeAudioContext = React.useCallback(async () => {
@@ -105,7 +154,7 @@ export const useAudio = () => {
 
   // Resume the shared audio graph directly from a user gesture on every platform.
   React.useEffect(() => {
-    const handleUserInteraction = async (event) => {
+    const handleUserInteraction = async () => {
       setUserInteracted(true);
 
       // Initialize Web Audio if not already done
@@ -167,6 +216,8 @@ export const useAudio = () => {
         audioContextRef.current.close();
         audioContextRef.current = null;
       }
+      eqNodesRef.current = [];
+      analyserNodeRef.current = null;
     };
   }, [connectAudioSource, isMobile]);
 
@@ -296,7 +347,7 @@ export const useAudio = () => {
 
     if (sourceNodeRef.current && gainNodeRef.current) {
       try {
-        gainNodeRef.current.gain.value = clampedVolume;
+        gainNodeRef.current.gain.value = clampedVolume * 0.7079;
       } catch (error) {
         console.error("Failed to set Web Audio volume:", error);
         if (audioRef.current) {
@@ -340,5 +391,12 @@ export const useAudio = () => {
     userInteracted,
     isUsingWebAudio,
     isAudioContextReady,
+    eqPreset,
+    eqPresets: Object.keys(EQ_PRESETS),
+    eqGains,
+    eqLabels: EQ_LABELS,
+    setEqBand,
+    setEqPreset,
+    analyserNode: analyserNodeRef.current,
   };
 };

@@ -36,6 +36,7 @@ export const musicStore = createStore((setState, getState) => {
     queue: [],
     isPlaying: false,
     volume: 1,
+    playbackRate: 1,
     progress: 0,
     isShuffle: false,
     isRepeat: false,
@@ -192,8 +193,14 @@ export const musicStore = createStore((setState, getState) => {
       }
     },
 
+    // Action: Stop playback without toggling its current state
+    pausePlayback: () => setState({ isPlaying: false }),
+
     // Action: Set volume
     setVolume: (volume) => setState({ volume }),
+
+    // Action: Set playback speed
+    setPlaybackRate: (playbackRate) => setState({ playbackRate }),
 
     // Action: Set progress
     setProgress: (progress) => setState({ progress }),
@@ -313,7 +320,9 @@ export const useMusicStoreWithActions = () => {
     playNext: s.playNext,
     playPrevious: s.playPrevious,
     togglePlayPause: s.togglePlayPause,
+    pausePlayback: s.pausePlayback,
     setVolume: s.setVolume,
+    setPlaybackRate: s.setPlaybackRate,
     setProgress: s.setProgress,
     seekTo: s.seekTo,
     toggleShuffle: s.toggleShuffle,

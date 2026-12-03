@@ -128,11 +128,15 @@ const mapSongData = (song) => {
       format: bestStream ? getStreamFormat(bestStream) : getStreamFormat(song),
       lossless: false,
     },
+    source: "JioSaavn",
     language: song.language || "unknown",
   };
 };
 
 const mapJamendoData = (track) => {
+  const licenseUrl = track.license_ccurl || "";
+  const royaltyFree = /^https?:\/\/creativecommons\.org\/(?:licenses|publicdomain)\//i.test(licenseUrl);
+
   return {
     id: `jam-${track.id}`,
     title: track.name,
@@ -146,6 +150,9 @@ const mapJamendoData = (track) => {
       format: "MP3",
       lossless: false,
     },
+    source: "Jamendo",
+    licenseUrl,
+    royaltyFree,
     language: "global",
   };
 };

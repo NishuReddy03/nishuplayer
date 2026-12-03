@@ -64,12 +64,23 @@ const AutoplayIcon = ({ size = 24, active = false }) => (
   </svg>
 );
 
-const PlayerBar = () => {
+const PlayerBar = ({
+  analyserNode,
+  eqPreset,
+  eqPresets = [],
+  eqGains = [],
+  eqLabels = [],
+  setEqBand,
+  setEqPreset,
+}) => {
   const localFilesInputRef = React.useRef(null);
+  const sleepTimerRef = React.useRef(null);
+  const visualizerRef = React.useRef(null);
   const {
     currentSong,
     isPlaying,
     volume,
+    playbackRate,
     progress,
     isShuffle,
     isRepeat,
@@ -85,9 +96,81 @@ const PlayerBar = () => {
     toggleAutoplay,
     toggleFavorite,
     playLocalFiles,
+    pausePlayback,
+    setPlaybackRate,
     setProgress,
     seekTo,
   } = useMusicStoreWithActions();
+  const [sleepTimer, setSleepTimer] = React.useState("off");
+  const [isEqOpen, setIsEqOpen] = React.useState(false);
+  const [isNowPlayingOpen, setIsNowPlayingOpen] = React.useState(false);
+  const [downloadError, setDownloadError] = React.useState("");
+
+  React.useEffect(() => {
+    window.clearTimeout(sleepTimerRef.current);
+    if (sleepTimer === "off") return undefined;
+
+    sleepTimerRef.current = window.setTimeout(() => {
+      pausePlayback();
+      setSleepTimer("off");
+    }, Number(sleepTimer) * 60 * 1000);
+
+    return () => window.clearTimeout(sleepTimerRef.current);
+  }, [sleepTimer, pausePlayback]);
+
+  React.useEffect(() => {
+    if (!isNowPlayingOpen) return undefined;
+    const previousOverflow = document.body.style.overflow;
+    const handleKeyDown = (event) => {
+      if (event.key === "Escape") setIsNowPlayingOpen(false);
+    };
+    document.body.style.overflow = "hidden";
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [isNowPlayingOpen]);
+
+  React.useEffect(() => {
+    const canvas = visualizerRef.current;
+    if (!canvas || !analyserNode || !isPlaying) return undefined;
+
+    const context = canvas.getContext("2d");
+    if (!context) return undefined;
+    const frequencyData = new Uint8Array(analyserNode.frequencyBinCount);
+    let animationFrame = 0;
+
+    const draw = () => {
+      const bounds = canvas.getBoundingClientRect();
+      const pixelRatio = window.devicePixelRatio || 1;
+      if (canvas.width !== Math.round(bounds.width * pixelRatio) || canvas.height !== Math.round(bounds.height * pixelRatio)) {
+        canvas.width = Math.round(bounds.width * pixelRatio);
+        canvas.height = Math.round(bounds.height * pixelRatio);
+      }
+
+      context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+      context.clearRect(0, 0, bounds.width, bounds.height);
+      analyserNode.getByteFrequencyData(frequencyData);
+      const bars = Math.min(48, Math.floor(bounds.width / 4));
+      const gap = 2;
+      const barWidth = bars ? Math.max(1, (bounds.width - gap * (bars - 1)) / bars) : 0;
+      const gradient = context.createLinearGradient(0, bounds.height, 0, 0);
+      gradient.addColorStop(0, "#1db954");
+      gradient.addColorStop(1, "#80ffbd");
+      context.fillStyle = gradient;
+
+      for (let index = 0; index < bars; index += 1) {
+        const frequencyIndex = Math.floor(((index + 1) / bars) ** 2 * (frequencyData.length - 1));
+        const height = Math.max(2, (frequencyData[frequencyIndex] / 255) * bounds.height);
+        context.fillRect(index * (barWidth + gap), bounds.height - height, barWidth, height);
+      }
+      animationFrame = window.requestAnimationFrame(draw);
+    };
+
+    animationFrame = window.requestAnimationFrame(draw);
+    return () => window.cancelAnimationFrame(animationFrame);
+  }, [analyserNode, isPlaying]);
 
   const formatTime = (seconds) => {
     if (!seconds || isNaN(seconds)) return "0:00";
@@ -100,6 +183,7 @@ const PlayerBar = () => {
     const progressBar = e.currentTarget;
     const clickX = e.clientX - progressBar.getBoundingClientRect().left;
     const width = progressBar.getBoundingClientRect().width;
+    if (!width) return;
     const newProgress = Math.max(0, Math.min(1, clickX / width));
     setProgress(newProgress);
   };
@@ -108,6 +192,7 @@ const PlayerBar = () => {
     const volumeBar = e.currentTarget;
     const clickX = e.clientX - volumeBar.getBoundingClientRect().left;
     const width = volumeBar.getBoundingClientRect().width;
+    if (!width) return;
     const newVolume = Math.max(0, Math.min(1, clickX / width));
     setVolume(newVolume);
   };
@@ -116,42 +201,73 @@ const PlayerBar = () => {
   const qualityLabel = activeAudioQuality?.lossless
     ? `Lossless${activeAudioQuality.format ? ` · ${activeAudioQuality.format}` : ""}`
     : activeAudioQuality?.bitrate
-      ? `${activeAudioQuality.bitrate}kbps${activeAudioQuality.bitrate >= 320 ? " HQ" : ""}${activeAudioQuality.format ? ` · ${activeAudioQuality.format}` : ""}`
+      ? `${activeAudioQuality.bitrate}kbps${activeAudioQuality.bitrate >= 320 ? " HQ" : ""}`
       : activeAudioQuality?.format || "Quality unknown";
+  const sourceLabel = currentSong?.source
+    || (currentSong?.local ? "Local" : currentSong?.id?.startsWith("jam-") ? "Jamendo" : "JioSaavn");
+  const sourcePillLabel = `${qualityLabel}${currentSong?.royaltyFree ? " CC" : sourceLabel ? ` ${sourceLabel}` : ""}`;
+
+  const handleDownload = async () => {
+    if (!currentSong?.royaltyFree || !currentSong.url) return;
+    setDownloadError("");
+    try {
+      const response = await fetch(currentSong.url);
+      if (!response.ok) throw new Error(`Download failed with HTTP ${response.status}`);
+      const blob = await response.blob();
+      if (!blob.size || (blob.type && !blob.type.startsWith("audio/") && blob.type !== "application/octet-stream")) {
+        throw new Error("The provider did not return an audio file");
+      }
+
+      const downloadUrl = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = downloadUrl;
+      link.download = `${currentSong.title || "track"}.mp3`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 30000);
+    } catch (error) {
+      console.error("Royalty-free track download failed:", error);
+      setDownloadError("Download unavailable");
+    }
+  };
+
+  const openNowPlayingSheet = () => {
+    if (window.matchMedia("(max-width: 768px)").matches) setIsNowPlayingOpen(true);
+  };
 
   return (
     <div className="playerbar">
+      {isPlaying && currentSong && (
+        <canvas
+          ref={visualizerRef}
+          className="audio-spectrum"
+          aria-hidden="true"
+        />
+      )}
       {/* Now Playing Section */}
       <div className="now-playing">
         {currentSong ? (
           <>
-            <img
-              src={currentSong.image}
-              alt="Album Art"
-              className="album-art-placeholder"
-            />
+            <button
+              type="button"
+              className="album-art-button"
+              onClick={openNowPlayingSheet}
+              aria-label="Open now playing"
+            >
+              <img src={currentSong.image} alt="" className="album-art-placeholder" />
+            </button>
             <div className="song-info">
-              <div className="song-title text-ellipsis">{currentSong.title}</div>
+              <div className="song-title-row">
+                <div className="song-title text-ellipsis">{currentSong.title}</div>
+                <span
+                  className="quality-source-pill"
+                  title={`Active stream: ${qualityLabel}${activeAudioQuality?.format ? ` ${activeAudioQuality.format}` : ""} · ${sourceLabel}${currentSong.royaltyFree ? " · Creative Commons licensed" : ""}`}
+                >
+                  {sourcePillLabel}
+                </span>
+              </div>
               <div className="song-artist text-ellipsis">{currentSong.artist}</div>
-              <span
-                role="status"
-                aria-label={`Audio quality: ${qualityLabel}`}
-                title={`Active stream: ${qualityLabel}`}
-                style={{
-                  alignSelf: "flex-start",
-                  marginTop: 4,
-                  padding: "2px 6px",
-                  borderRadius: 4,
-                  background: "var(--color-bg-highlight)",
-                  color: "var(--color-primary)",
-                  fontSize: "0.65rem",
-                  fontWeight: 700,
-                  lineHeight: 1.3,
-                  whiteSpace: "nowrap",
-                }}
-              >
-                {qualityLabel}
-              </span>
             </div>
             <button
               className="heart-btn"
@@ -239,8 +355,86 @@ const PlayerBar = () => {
 
       {/* Player Utils Section */}
       <div className="player-utils">
+        <div className="eq-container">
+          <button
+            type="button"
+            className={`util-btn studio-tool-btn ${isEqOpen ? "active" : ""}`}
+            onClick={() => setIsEqOpen((open) => !open)}
+            aria-expanded={isEqOpen}
+            aria-label="Equalizer presets and bands"
+          >
+            EQ
+          </button>
+          {isEqOpen && (
+            <div className="eq-popover studio-eq-popover">
+              <label className="eq-preset-label">
+                Preset
+                <select value={eqPreset} onChange={(event) => setEqPreset(event.target.value)}>
+                  {eqPreset === "Custom" && <option value="Custom">Custom</option>}
+                  {eqPresets.map((preset) => <option key={preset} value={preset}>{preset}</option>)}
+                </select>
+              </label>
+              {eqLabels.map((label, index) => (
+                <div className="eq-slider" key={label}>
+                  <label htmlFor={`eq-band-${index}`}>
+                    <span>{label}</span>
+                    <span>{Number(eqGains[index] || 0)} dB</span>
+                  </label>
+                  <input
+                    id={`eq-band-${index}`}
+                    type="range"
+                    min="-12"
+                    max="12"
+                    step="1"
+                    value={eqGains[index] || 0}
+                    onChange={(event) => setEqBand(index, event.target.value)}
+                  />
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+        <label className="player-option">
+          <span>Sleep</span>
+          <select
+            className="player-option-select"
+            value={sleepTimer}
+            onChange={(event) => setSleepTimer(event.target.value)}
+            aria-label="Sleep timer"
+          >
+            <option value="off">Off</option>
+            <option value="15">15m</option>
+            <option value="30">30m</option>
+            <option value="45">45m</option>
+            <option value="60">60m</option>
+          </select>
+        </label>
+        <label className="player-option">
+          <span>Speed</span>
+          <select
+            className="player-option-select"
+            value={playbackRate}
+            onChange={(event) => setPlaybackRate(Number(event.target.value))}
+            aria-label="Playback speed"
+          >
+            <option value="0.85">0.85x</option>
+            <option value="1">1.0x</option>
+            <option value="1.15">1.15x</option>
+            <option value="1.25">1.25x</option>
+          </select>
+        </label>
+        {currentSong?.royaltyFree && (
+          <button
+            type="button"
+            className="studio-tool-btn download-track-btn"
+            onClick={handleDownload}
+            title={`Download CC-licensed track (${currentSong.licenseUrl})`}
+          >
+            Download
+          </button>
+        )}
         <button
-          className="util-btn"
+          className="util-btn studio-tool-btn add-audio-btn"
           type="button"
           title="Add local FLAC, WAV, or MP3 files"
           onClick={() => localFilesInputRef.current?.click()}
@@ -285,6 +479,56 @@ const PlayerBar = () => {
             <div className="volume-fill" style={{ width: `${volume * 100}%` }} />
           </div>
         </div>
+        {downloadError && <span className="download-error" role="status">{downloadError}</span>}
+        {isNowPlayingOpen && currentSong && (
+          <div
+            className="now-playing-overlay"
+            role="presentation"
+            onClick={() => setIsNowPlayingOpen(false)}
+          >
+            <section
+              className="now-playing-sheet"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Now Playing"
+              onClick={(event) => event.stopPropagation()}
+            >
+              <button
+                type="button"
+                className="sheet-close-btn"
+                onClick={() => setIsNowPlayingOpen(false)}
+                aria-label="Close now playing"
+              >
+                ×
+              </button>
+              <p className="sheet-eyebrow">Now Playing</p>
+              <img src={currentSong.image} alt="" className="sheet-album-art" />
+              <div className="sheet-track-heading">
+                <div>
+                  <h2>{currentSong.title}</h2>
+                  <p>{currentSong.artist}</p>
+                </div>
+                <span className="quality-source-pill">{sourcePillLabel}</span>
+              </div>
+              <div className="sheet-progress">
+                <div className="progress-bar" onClick={handleProgressClick}>
+                  <div className="progress-fill" style={{ width: `${progress * 100}%` }} />
+                </div>
+                <div className="sheet-time-row">
+                  <span>{formatTime(progress * currentSong.duration)}</span>
+                  <span>{formatTime(currentSong.duration)}</span>
+                </div>
+              </div>
+              <div className="sheet-controls">
+                <button type="button" className="control-btn" onClick={playPrevious} aria-label="Previous track"><SkipPrevIcon /></button>
+                <button type="button" className="play-pause-btn" onClick={togglePlayPause} aria-label={isPlaying ? "Pause" : "Play"}>
+                  {isPlaying ? <PauseIcon /> : <PlayIcon />}
+                </button>
+                <button type="button" className="control-btn" onClick={playNext} aria-label="Next track"><SkipNextIcon /></button>
+              </div>
+            </section>
+          </div>
+        )}
       </div>
     </div>
   );

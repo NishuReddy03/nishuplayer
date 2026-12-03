@@ -126,6 +126,9 @@ const SearchArea = ({ searchQuery }) => {
               <div className="song-info-card">
                 <h3 className="song-title-card text-ellipsis">{song.title}</h3>
                 <p className="song-artist-card text-ellipsis">{song.artist}</p>
+                <span className="song-source-badge">
+                  {song.source || (song.id?.startsWith("jam-") ? "Jamendo" : "JioSaavn")}
+                </span>
               </div>
             </div>
           ))}
