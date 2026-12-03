@@ -7,6 +7,7 @@ export const useAudio = () => {
   const sourceNodeRef = React.useRef(null);
   const bassNodeRef = React.useRef(null);
   const trebleNodeRef = React.useRef(null);
+  const compressorNodeRef = React.useRef(null);
 
   const [isAudioContextReady, setIsAudioContextReady] = React.useState(false);
   const [isMobileAudioBlocked, setIsMobileAudioBlocked] = React.useState(false);
@@ -25,47 +26,68 @@ export const useAudio = () => {
     return isMobileDevice || hasTouch;
   }, []);
 
-  // Initialize Web Audio API for mobile with better error handling
-  const initializeWebAudio = React.useCallback(async () => {
-    if (!isMobile || audioContextRef.current) return;
+  const connectAudioSource = React.useCallback(() => {
+    const audio = audioRef.current;
+    const context = audioContextRef.current;
+    if (!audio || !context || context.state !== "running" || !bassNodeRef.current || sourceNodeRef.current) return;
 
     try {
-      // Create AudioContext with better compatibility
+      sourceNodeRef.current = context.createMediaElementSource(audio);
+      sourceNodeRef.current.connect(bassNodeRef.current);
+      gainNodeRef.current.gain.value = audio.volume;
+      audio.volume = 1;
+    } catch (error) {
+      console.warn("Web Audio connection failed; using native audio playback.", error);
+    }
+  }, []);
+
+  // Initialize a shared, peak-controlled graph on both mobile and desktop.
+  const initializeWebAudio = React.useCallback(async () => {
+    if (audioContextRef.current) return true;
+
+    try {
       const AudioContextClass = window.AudioContext || window.webkitAudioContext;
       if (!AudioContextClass) {
         console.warn("Web Audio API not supported, falling back to HTML5 Audio");
         setIsUsingWebAudio(false);
-        return;
+        return false;
       }
 
       audioContextRef.current = new AudioContextClass();
       gainNodeRef.current = audioContextRef.current.createGain();
-      
-      // Initialize Filters
       bassNodeRef.current = audioContextRef.current.createBiquadFilter();
       bassNodeRef.current.type = "lowshelf";
       bassNodeRef.current.frequency.value = 150;
+      bassNodeRef.current.gain.value = 3;
 
       trebleNodeRef.current = audioContextRef.current.createBiquadFilter();
       trebleNodeRef.current.type = "highshelf";
       trebleNodeRef.current.frequency.value = 4000;
 
-      // Connect Graph: Bass -> Treble -> Gain -> Destination
+      compressorNodeRef.current = audioContextRef.current.createDynamicsCompressor();
+      compressorNodeRef.current.threshold.value = -12;
+      compressorNodeRef.current.knee.value = 6;
+      compressorNodeRef.current.ratio.value = 8;
+      compressorNodeRef.current.attack.value = 0.003;
+      compressorNodeRef.current.release.value = 0.2;
+
       bassNodeRef.current.connect(trebleNodeRef.current);
-      trebleNodeRef.current.connect(gainNodeRef.current);
+      trebleNodeRef.current.connect(compressorNodeRef.current);
+      compressorNodeRef.current.connect(gainNodeRef.current);
       gainNodeRef.current.connect(audioContextRef.current.destination);
 
-      console.log("Web Audio API initialized for mobile device");
       setIsUsingWebAudio(true);
+      return true;
     } catch (error) {
       console.error("Failed to initialize Web Audio API:", error);
       setIsUsingWebAudio(false);
+      return false;
     }
-  }, [isMobile]);
+  }, [connectAudioSource]);
 
   // Resume AudioContext on user interaction
   const resumeAudioContext = React.useCallback(async () => {
-    if (!audioContextRef.current) return;
+    if (!audioContextRef.current) return false;
 
     try {
       if (audioContextRef.current.state === 'suspended') {
@@ -74,17 +96,16 @@ export const useAudio = () => {
       }
       setIsAudioContextReady(true);
       setUserInteracted(true);
+      return true;
     } catch (error) {
       console.error("Failed to resume AudioContext:", error);
+      return false;
     }
   }, []);
 
-  // Handle user interaction for mobile with multiple event types
+  // Resume the shared audio graph directly from a user gesture on every platform.
   React.useEffect(() => {
-    if (!isMobile) return;
-
     const handleUserInteraction = async (event) => {
-      console.log("User interaction detected:", event.type);
       setUserInteracted(true);
 
       // Initialize Web Audio if not already done
@@ -114,7 +135,7 @@ export const useAudio = () => {
       document.removeEventListener('touchend', handleUserInteraction);
       document.removeEventListener('keydown', handleUserInteraction);
     };
-  }, [isMobile, isUsingWebAudio, initializeWebAudio, resumeAudioContext]);
+  }, [initializeWebAudio, resumeAudioContext]);
 
   // Initialize audio element
   React.useEffect(() => {
@@ -122,32 +143,11 @@ export const useAudio = () => {
       const audio = new Audio();
       audio.preload = "auto";
       audio.volume = 1;
-      // Important for cross-domain streaming from open APIs
       audio.crossOrigin = "anonymous";
 
-      audio.addEventListener("canplay", () => {
-        if (isUsingWebAudio && audioContextRef.current && audioContextRef.current.state === 'running') {
-          try {
-            // ONLY create the source once
-            if (!sourceNodeRef.current) {
-              sourceNodeRef.current = audioContextRef.current.createMediaElementSource(audio);
-              sourceNodeRef.current.connect(bassNodeRef.current);
-            }
-          } catch (e) {
-            console.warn("Web Audio connection failed, falling back to direct playback", e);
-          }
-        }
-      });
-
-      audio.addEventListener("error", (error) => {
+      audio.addEventListener("canplay", connectAudioSource);
+      audio.addEventListener("error", () => {
         console.error("Audio Error:", audio.error?.message);
-        // Fallback: If anonymous fails (CORS), try without it
-        if (audio.crossOrigin === "anonymous") {
-          console.log("Retrying without CORS...");
-          audio.removeAttribute("crossOrigin");
-          audio.load();
-          audio.play().catch(() => {});
-        }
         if (isMobile) {
           setIsMobileAudioBlocked(true);
         }
@@ -160,6 +160,7 @@ export const useAudio = () => {
       if (audioRef.current) {
         audioRef.current.pause();
         audioRef.current.src = "";
+        audioRef.current.removeEventListener("canplay", connectAudioSource);
         audioRef.current = null;
       }
       if (audioContextRef.current) {
@@ -167,14 +168,14 @@ export const useAudio = () => {
         audioContextRef.current = null;
       }
     };
-  }, [isUsingWebAudio]);
+  }, [connectAudioSource, isMobile]);
 
   // Set audio source
   const setAudioSource = React.useCallback((url) => {
     if (!audioRef.current || !url) return;
 
     // Ensure URL is HTTPS to avoid mixed-content blocks on mobile
-    const secureUrl = url.replace("http://", "https://");
+    const secureUrl = url.replace(/^http:\/\//i, "https://");
     audioRef.current.src = secureUrl;
     audioRef.current.load();
   }, []);
@@ -186,7 +187,7 @@ export const useAudio = () => {
       return false;
     }
 
-    // On mobile, ensure user has interacted and AudioContext is ready
+    // AudioContext must be resumed by the user's play interaction on each platform.
     if (isMobile) {
       if (!userInteracted) {
         console.warn("Mobile: Waiting for user interaction before playing audio");
@@ -194,9 +195,12 @@ export const useAudio = () => {
         return false;
       }
 
-      if (isUsingWebAudio && audioContextRef.current && audioContextRef.current.state === 'suspended') {
-        await resumeAudioContext();
-      }
+    }
+
+    await initializeWebAudio();
+    if (audioContextRef.current) {
+      const resumed = audioContextRef.current.state === "running" || await resumeAudioContext();
+      if (resumed) connectAudioSource();
     }
 
     // Wait for audio to be ready if it's not loaded yet
@@ -276,7 +280,7 @@ export const useAudio = () => {
       }
       return false;
     }
-  }, [isMobile, userInteracted, isUsingWebAudio, resumeAudioContext]);
+  }, [isMobile, userInteracted, initializeWebAudio, connectAudioSource, resumeAudioContext]);
 
   // Pause audio
   const pause = React.useCallback(() => {
@@ -290,24 +294,19 @@ export const useAudio = () => {
   const setVolume = React.useCallback((volume) => {
     const clampedVolume = Math.max(0, Math.min(1, volume));
 
-    if (isUsingWebAudio && gainNodeRef.current) {
-      // Use Web Audio gain node for mobile
+    if (sourceNodeRef.current && gainNodeRef.current) {
       try {
         gainNodeRef.current.gain.value = clampedVolume;
-        console.log("Web Audio volume set to:", clampedVolume);
       } catch (error) {
         console.error("Failed to set Web Audio volume:", error);
-        // Fall back to HTML5 Audio
         if (audioRef.current) {
           audioRef.current.volume = clampedVolume;
         }
       }
     } else if (audioRef.current) {
-      // Use HTML5 Audio volume for desktop or fallback
       audioRef.current.volume = clampedVolume;
-      console.log("HTML5 Audio volume set to:", clampedVolume);
     }
-  }, [isUsingWebAudio]);
+  }, []);
 
   // Seek to position
   const seek = React.useCallback((position) => {

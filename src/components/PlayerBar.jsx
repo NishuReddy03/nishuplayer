@@ -65,6 +65,7 @@ const AutoplayIcon = ({ size = 24, active = false }) => (
 );
 
 const PlayerBar = () => {
+  const localFilesInputRef = React.useRef(null);
   const {
     currentSong,
     isPlaying,
@@ -74,6 +75,7 @@ const PlayerBar = () => {
     isRepeat,
     autoplay,
     favoriteSongs,
+    activeAudioQuality,
     togglePlayPause,
     playNext,
     playPrevious,
@@ -82,6 +84,7 @@ const PlayerBar = () => {
     toggleRepeat,
     toggleAutoplay,
     toggleFavorite,
+    playLocalFiles,
     setProgress,
     seekTo,
   } = useMusicStoreWithActions();
@@ -110,6 +113,11 @@ const PlayerBar = () => {
   };
 
   const isFavorite = currentSong ? favoriteSongs.some((s) => s.id === currentSong.id) : false;
+  const qualityLabel = activeAudioQuality?.lossless
+    ? `Lossless${activeAudioQuality.format ? ` · ${activeAudioQuality.format}` : ""}`
+    : activeAudioQuality?.bitrate
+      ? `${activeAudioQuality.bitrate}kbps${activeAudioQuality.bitrate >= 320 ? " HQ" : ""}${activeAudioQuality.format ? ` · ${activeAudioQuality.format}` : ""}`
+      : activeAudioQuality?.format || "Quality unknown";
 
   return (
     <div className="playerbar">
@@ -125,6 +133,25 @@ const PlayerBar = () => {
             <div className="song-info">
               <div className="song-title text-ellipsis">{currentSong.title}</div>
               <div className="song-artist text-ellipsis">{currentSong.artist}</div>
+              <span
+                role="status"
+                aria-label={`Audio quality: ${qualityLabel}`}
+                title={`Active stream: ${qualityLabel}`}
+                style={{
+                  alignSelf: "flex-start",
+                  marginTop: 4,
+                  padding: "2px 6px",
+                  borderRadius: 4,
+                  background: "var(--color-bg-highlight)",
+                  color: "var(--color-primary)",
+                  fontSize: "0.65rem",
+                  fontWeight: 700,
+                  lineHeight: 1.3,
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {qualityLabel}
+              </span>
             </div>
             <button
               className="heart-btn"
@@ -212,6 +239,35 @@ const PlayerBar = () => {
 
       {/* Player Utils Section */}
       <div className="player-utils">
+        <button
+          className="util-btn"
+          type="button"
+          title="Add local FLAC, WAV, or MP3 files"
+          onClick={() => localFilesInputRef.current?.click()}
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            marginRight: 12,
+            color: "var(--color-text-secondary)",
+            cursor: "pointer",
+            fontSize: "0.75rem",
+            whiteSpace: "nowrap",
+          }}
+        >
+          Add audio
+        </button>
+        <input
+          ref={localFilesInputRef}
+          type="file"
+          accept=".flac,.wav,.mp3,audio/flac,audio/wav,audio/mpeg"
+          multiple
+          aria-label="Add local FLAC, WAV, or MP3 files"
+          style={{ display: "none" }}
+          onChange={(event) => {
+            playLocalFiles(event.target.files);
+            event.target.value = "";
+          }}
+        />
         {/* Volume Control */}
         <div className="volume-control">
           <button

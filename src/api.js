@@ -19,6 +19,46 @@ const decodeHtml = (html) => {
   return txt.value;
 };
 
+const getAudioBitrate = (stream) => {
+  const bitrate = stream.bitrate ?? stream.quality;
+  const match = String(bitrate || "").match(/\d+/);
+  return match ? Number(match[0]) : 0;
+};
+
+const getStreamFormat = (stream) => {
+  const description = [
+    stream.format,
+    stream.type,
+    stream.mimeType,
+    stream.link,
+    stream.url,
+  ].filter(Boolean).join(" ").toLowerCase();
+
+  if (/flac/.test(description)) return "FLAC";
+  if (/wav/.test(description)) return "WAV";
+  if (/aac|mp4|m4a/.test(description)) return "AAC";
+  if (/mp3/.test(description)) return "MP3";
+  return "";
+};
+
+const getBestImage = (images) => {
+  if (!Array.isArray(images)) return typeof images === "string" ? images : "";
+  const rankedImages = images
+    .map((image) => {
+      const link = image.link || image.url || "";
+      const dimensions = String(image.quality || "").match(/(\d+)\s*x\s*(\d+)/i);
+      const width = Number(dimensions?.[1] || image.width || 0);
+      const height = Number(dimensions?.[2] || image.height || 0);
+      return { link, width, height };
+    })
+    .filter((image) => image.link)
+    .sort((a, b) => (b.width * b.height) - (a.width * a.height));
+
+  return rankedImages.find(({ width, height }) => width === 500 && height === 500)?.link
+    || rankedImages[0]?.link
+    || "";
+};
+
 const fetchWithFallback = async (endpoint) => {
   let lastError = null;
   for (const base of API_MIRRORS) {
@@ -47,27 +87,19 @@ const fetchWithFallback = async (endpoint) => {
 };
 
 const mapSongData = (song) => {
-  // Get best quality audio URL
-  let audioUrl = "";
-  if (song.downloadUrl && Array.isArray(song.downloadUrl)) {
-    const sortedByQuality = song.downloadUrl
-      .map((item) => ({
-        ...item,
-        qualityNum: parseInt(item.quality.replace("kbps", "")) || 0,
-      }))
-      .sort((a, b) => b.qualityNum - a.qualityNum);
-    audioUrl = sortedByQuality[0]?.link || "";
-  } else if (song.url) {
-    audioUrl = song.url;
-  }
-
-  // Get best quality image
-  let imageUrl = "";
-  if (song.image && Array.isArray(song.image)) {
-    imageUrl = song.image[song.image.length - 1]?.link || song.image[song.image.length - 1]?.url || "";
-  } else if (typeof song.image === "string") {
-    imageUrl = song.image;
-  }
+  const streams = Array.isArray(song.downloadUrl)
+    ? song.downloadUrl
+        .filter((stream) => stream.link || stream.url)
+        .map((stream) => ({
+          ...stream,
+          bitrate: getAudioBitrate(stream),
+        }))
+        .sort((a, b) => b.bitrate - a.bitrate)
+    : [];
+  const bestStream = streams[0];
+  const audioUrl = bestStream?.link || bestStream?.url || song.url || "";
+  const bitrate = bestStream?.bitrate || Number(song.bitrate) || 0;
+  const imageUrl = getBestImage(song.image);
 
   // Handle artist mapping (can be string, array of strings, or array of objects)
   let artist = "Unknown Artist";
@@ -91,6 +123,11 @@ const mapSongData = (song) => {
     duration: parseInt(song.duration, 10) || 0,
     image: imageUrl || "https://via.placeholder.com/150",
     url: audioUrl,
+    audioQuality: {
+      bitrate,
+      format: bestStream ? getStreamFormat(bestStream) : getStreamFormat(song),
+      lossless: false,
+    },
     language: song.language || "unknown",
   };
 };
@@ -104,6 +141,11 @@ const mapJamendoData = (track) => {
     duration: parseInt(track.duration, 10) || 0,
     image: track.album_image || track.image || "https://via.placeholder.com/150",
     url: track.audio,
+    audioQuality: {
+      bitrate: 320,
+      format: "MP3",
+      lossless: false,
+    },
     language: "global",
   };
 };
@@ -111,7 +153,7 @@ const mapJamendoData = (track) => {
 const searchJamendo = async (query, limit = 10) => {
   try {
     const response = await fetch(
-      `${JAMENDO_BASE}/tracks/?client_id=${JAMENDO_CLIENT_ID}&format=jsonsearch&search=${encodeURIComponent(query)}&limit=${limit}&audioformat=mp32`
+      `${JAMENDO_BASE}/tracks/?client_id=${JAMENDO_CLIENT_ID}&format=jsonsearch&search=${encodeURIComponent(query)}&limit=${limit}&audioformat=mp32&imagesize=500`
     );
     if (!response.ok) return [];
     const data = await response.json();
@@ -125,7 +167,7 @@ const searchJamendo = async (query, limit = 10) => {
 export const getFreeMusic = async (limit = 30) => {
   try {
     const response = await fetch(
-      `${JAMENDO_BASE}/tracks/?client_id=${JAMENDO_CLIENT_ID}&format=jsonsearch&order=buzzrate_desc&limit=${limit}&audioformat=mp32`
+      `${JAMENDO_BASE}/tracks/?client_id=${JAMENDO_CLIENT_ID}&format=jsonsearch&order=buzzrate_desc&limit=${limit}&audioformat=mp32&imagesize=500`
     );
     if (!response.ok) return [];
     const data = await response.json();
@@ -160,7 +202,7 @@ export const getTrending = async (language = "hindi") => {
   try {
     // If language is English or global, try Jamendo charts too
     if (language.toLowerCase() === "english") {
-      const jamResponse = await fetch(`${JAMENDO_BASE}/tracks/?client_id=${JAMENDO_CLIENT_ID}&format=jsonsearch&order=ratingweek_desc&limit=20`);
+      const jamResponse = await fetch(`${JAMENDO_BASE}/tracks/?client_id=${JAMENDO_CLIENT_ID}&format=jsonsearch&order=ratingweek_desc&limit=20&audioformat=mp32&imagesize=500`);
       if (jamResponse.ok) {
         const jamData = await jamResponse.json();
         if (jamData.results) return jamData.results.map(mapJamendoData);

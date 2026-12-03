@@ -32,6 +32,7 @@ export const musicStore = createStore((setState, getState) => {
 
   return {
     currentSong: null,
+    activeAudioQuality: null,
     queue: [],
     isPlaying: false,
     volume: 1,
@@ -55,10 +56,11 @@ export const musicStore = createStore((setState, getState) => {
       setState((state) => {
         // Add to history
         const newHistory = [song, ...state.history.filter((s) => s.id !== song.id)].slice(0, 50);
-        localStorage.setItem("nishu_history", JSON.stringify(newHistory));
+        localStorage.setItem("nishu_history", JSON.stringify(newHistory.filter((item) => !item.local)));
 
         return {
           currentSong: song,
+          activeAudioQuality: song.audioQuality || null,
           queue: queue || state.queue,
           isPlaying: true,
           progress: 0,
@@ -119,6 +121,45 @@ export const musicStore = createStore((setState, getState) => {
       }
     },
 
+    // Action: Play local audio files selected by the user
+    playLocalFiles: (files) => {
+      const songs = Array.from(files || [])
+        .filter((file) => {
+          if (typeof File === "undefined" || !(file instanceof File)) return false;
+          const extension = file.name.split(".").pop()?.toLowerCase();
+          return ["flac", "wav", "mp3"].includes(extension)
+            || /audio\/(flac|wav|x-wav|mpeg)/i.test(file.type);
+        })
+        .map((file, index) => {
+          const extension = file.name.split(".").pop()?.toLowerCase();
+          const format = ({
+            flac: "FLAC",
+            wav: "WAV",
+            mp3: "MP3",
+          })[extension] || (/flac/i.test(file.type) ? "FLAC" : /wav/i.test(file.type) ? "WAV" : "MP3");
+          const title = file.name.replace(/\.[^.]+$/, "") || file.name;
+
+          return {
+            id: `local-${Date.now()}-${index}-${file.name}`,
+            local: true,
+            title,
+            artist: "Local audio",
+            album: "Local files",
+            duration: 0,
+            image: "https://via.placeholder.com/150",
+            url: URL.createObjectURL(file),
+            audioQuality: {
+              bitrate: 0,
+              format,
+              lossless: format === "FLAC" || format === "WAV",
+            },
+            language: "local",
+          };
+        });
+
+      if (songs.length > 0) getState().playSong(songs[0], songs);
+    },
+
     // Action: Play previous song
     playPrevious: () => {
       const state = getState();
@@ -175,7 +216,7 @@ export const musicStore = createStore((setState, getState) => {
           ? state.favoriteSongs.filter((s) => s.id !== song.id)
           : [...state.favoriteSongs, song];
 
-        localStorage.setItem("nishu_favorites", JSON.stringify(newFavorites));
+        localStorage.setItem("nishu_favorites", JSON.stringify(newFavorites.filter((item) => !item.local)));
         return { favoriteSongs: newFavorites };
       });
     },
@@ -268,6 +309,7 @@ export const useMusicStoreWithActions = () => {
   const state = useMusicStore();
   const actions = useMusicStore((s) => ({
     playSong: s.playSong,
+    playLocalFiles: s.playLocalFiles,
     playNext: s.playNext,
     playPrevious: s.playPrevious,
     togglePlayPause: s.togglePlayPause,
