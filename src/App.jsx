@@ -53,6 +53,9 @@ const App = () => {
     history,
     trendingSongs,
     newReleases,
+    isTrendingLoading,
+    isNewReleasesLoading,
+    languageRefreshKey,
     freeMusicSongs,
     activeLanguage,
     playNext,
@@ -141,7 +144,7 @@ const App = () => {
     } else if (activeNav === "free-music") {
       fetchFreeMusic();
     }
-  }, [activeNav, activeLanguage, fetchTrending, fetchNewReleases, fetchFreeMusic]);
+  }, [activeNav, activeLanguage, languageRefreshKey, fetchTrending, fetchNewReleases, fetchFreeMusic]);
 
   // Sync mobile audio blocked state
   React.useEffect(() => {
@@ -251,9 +254,11 @@ const App = () => {
             <CollectionHeader
               title="Trending Now"
               activeLanguage={activeLanguage}
-              onLanguageChange={setLanguage}
+              onLanguageChange={(language) => setLanguage(language, activeNav)}
             />
-            {trendingSongs.length === 0 ? (
+            {isTrendingLoading ? (
+              <div className="loading-spinner" role="status">Loading {activeLanguage} tracks...</div>
+            ) : trendingSongs.length === 0 ? (
               <div className="empty-message">
                 <p>No tracks were found from the open-music providers.</p>
                 <button 
@@ -276,9 +281,11 @@ const App = () => {
             <CollectionHeader
               title="New Releases"
               activeLanguage={activeLanguage}
-              onLanguageChange={setLanguage}
+              onLanguageChange={(language) => setLanguage(language, activeNav)}
             />
-            {newReleases.length === 0 ? (
+            {isNewReleasesLoading ? (
+              <div className="loading-spinner" role="status">Loading {activeLanguage} releases...</div>
+            ) : newReleases.length === 0 ? (
               <div className="empty-message">
                 <p>New Releases are currently unavailable.</p>
                 <button 
@@ -472,7 +479,7 @@ const SongListView = ({ title, songs, onPlay }) => {
                   <h3 className="song-title-card text-ellipsis">{song.title}</h3>
                   <p className="song-artist-card text-ellipsis">{song.artist}</p>
                   <span className="song-source-badge">
-                    {song.source || (song.local ? "Local" : song.id?.startsWith("jam-") ? "Jamendo" : "JioSaavn")}
+                    {song.source || (song.local ? "Local" : "Open Music")}
                   </span>
                 </div>
               </div>

@@ -1,6 +1,9 @@
 // Music Player Store with Zustand-like pattern
 import React from "react";
 
+let trendingRequestId = 0;
+let newReleasesRequestId = 0;
+
 const createStore = (initializer) => {
   let state = undefined;
   const listeners = new Set();
@@ -45,6 +48,9 @@ export const musicStore = createStore((setState, getState) => {
     history: Array.isArray(history) ? history : [],
     trendingSongs: [],
     newReleases: [],
+    isTrendingLoading: false,
+    isNewReleasesLoading: false,
+    languageRefreshKey: 0,
     freeMusicSongs: [],
     activeLanguage: "hindi",
     searchPage: 0,
@@ -233,29 +239,37 @@ export const musicStore = createStore((setState, getState) => {
 
     // Action: Fetch trending
     fetchTrending: async (language) => {
+      const requestId = ++trendingRequestId;
+      setState({ trendingSongs: [], isTrendingLoading: true });
       try {
         const { getTrending } = await import("./api");
         const songs = await getTrending(language);
-        setState({
-          trendingSongs: songs,
-          activeLanguage: language
-        });
+        if (requestId === trendingRequestId) {
+          setState({ trendingSongs: songs, isTrendingLoading: false });
+        }
       } catch (error) {
         console.error("Fetch trending failed:", error);
+        if (requestId === trendingRequestId) {
+          setState({ trendingSongs: [], isTrendingLoading: false });
+        }
       }
     },
 
     // Action: Fetch new releases
     fetchNewReleases: async (language) => {
+      const requestId = ++newReleasesRequestId;
+      setState({ newReleases: [], isNewReleasesLoading: true });
       try {
         const { getNewReleases } = await import("./api");
         const songs = await getNewReleases(language);
-        setState({
-          newReleases: songs,
-          activeLanguage: language
-        });
+        if (requestId === newReleasesRequestId) {
+          setState({ newReleases: songs, isNewReleasesLoading: false });
+        }
       } catch (error) {
         console.error("Fetch new releases failed:", error);
+        if (requestId === newReleasesRequestId) {
+          setState({ newReleases: [], isNewReleasesLoading: false });
+        }
       }
     },
 
@@ -271,7 +285,18 @@ export const musicStore = createStore((setState, getState) => {
     },
 
     // Action: Set active language
-    setLanguage: (lang) => setState({ activeLanguage: lang }),
+    setLanguage: (lang, activeNav) => {
+      trendingRequestId += 1;
+      newReleasesRequestId += 1;
+      setState((state) => ({
+        activeLanguage: lang,
+        languageRefreshKey: state.languageRefreshKey + 1,
+        trendingSongs: [],
+        newReleases: [],
+        isTrendingLoading: activeNav === "home" || activeNav === "trending",
+        isNewReleasesLoading: activeNav === "new-releases",
+      }));
+    },
 
     // Action: Load more search results
     loadMoreSearchResults: async (query) => {
