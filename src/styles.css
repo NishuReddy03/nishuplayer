@@ -2775,7 +2775,7 @@ h3 {
     left: 0;
     display: grid;
     height: calc(64px + env(safe-area-inset-bottom));
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-template-columns: repeat(6, minmax(0, 1fr));
     padding: 5px 12px env(safe-area-inset-bottom);
     border-top: 1px solid var(--color-border);
     background: color-mix(in srgb, var(--color-bg-elevated) 92%, transparent);

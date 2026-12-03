@@ -806,6 +806,7 @@ const PlayerBar = ({
           { id: "latest", label: "Latest", icon: "✦" },
           { id: "albums", label: "Albums", icon: "▣" },
           { id: "musicians", label: "Musicians", icon: "♫" },
+          { id: "search", label: "Search", icon: "⌕" },
           { id: "library", label: "Library", icon: "♡" },
         ].map((tab) => (
           <button

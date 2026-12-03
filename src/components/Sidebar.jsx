@@ -37,6 +37,13 @@ const MusicIcon = ({ size = 24 }) => (
   </svg>
 );
 
+const SearchIcon = ({ size = 24 }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+    <circle cx="11" cy="11" r="8" />
+    <path d="m21 21-4.35-4.35" />
+  </svg>
+);
+
 const Sidebar = ({ activeNav, setActiveNav, collapsed = false, onToggleCollapse }) => {
   const handleNavClick = (nav) => {
     setActiveNav(nav);
@@ -46,6 +53,7 @@ const Sidebar = ({ activeNav, setActiveNav, collapsed = false, onToggleCollapse 
     { id: "latest", label: "Latest", icon: PlusIcon },
     { id: "albums", label: "Albums", icon: MusicIcon },
     { id: "musicians", label: "Musicians", icon: GlobeIcon },
+    { id: "search", label: "Search", icon: SearchIcon },
     { id: "library", label: "Library", icon: HeartIcon },
   ];
 
