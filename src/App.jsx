@@ -134,7 +134,7 @@ const App = () => {
 
   // Fetch collection when activeNav changes
   React.useEffect(() => {
-    if (activeNav === "trending") {
+    if (activeNav === "home" || activeNav === "trending") {
       fetchTrending(activeLanguage);
     } else if (activeNav === "new-releases") {
       fetchNewReleases(activeLanguage);
@@ -243,7 +243,9 @@ const App = () => {
 
   const renderMainContent = () => {
     switch (activeNav) {
+      case "home":
       case "trending":
+      default:
         return (
           <div className="main-area-content">
             <CollectionHeader
@@ -310,10 +312,6 @@ const App = () => {
         return <SongListView title="Recently Played" songs={history} onPlay={(s) => playSong(s, history)} />;
       case "search":
         return <SearchArea searchQuery={searchQuery} onPlaySong={playSong} />;
-      case "home":
-      default:
-        // Reuse the trending logic for the home page to ensure consistency
-        return renderMainContent("trending");
     }
   };
 

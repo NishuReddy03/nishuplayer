@@ -101,10 +101,8 @@ nishuplayer/
 │   └── manifest.webmanifest    ← PWA manifest
 │
 ├── 🎨 Other Files
-│   ├── registerSW.js           ← Service worker loader
-│   ├── sw.js                   ← Service worker
 │   ├── vite.svg                ← Icon
-│   └── assets/                 ← Old built files (kept for reference)
+│   └── dist/                   ← Generated build, assets, and service worker
 │
 └── 📖 This Guide (GUIDE.md)
 ```
