@@ -1,6 +1,7 @@
 import React from "react";
 import { useMusicStoreWithActions } from "../store";
 import { CoverImage } from "./BrowseViews.jsx";
+import OfflinePinButton from "./OfflinePinButton.jsx";
 
 // Icon components (inline SVGs)
 const PlayIcon = ({ size = 24 }) => (
@@ -79,7 +80,6 @@ const PlayerBar = ({
   onOpenAlbum,
   ambientRgb = "29, 185, 84",
 }) => {
-  const localFilesInputRef = React.useRef(null);
   const sleepTimerRef = React.useRef(null);
   const visualizerRef = React.useRef(null);
   const sheetVisualizerRef = React.useRef(null);
@@ -106,7 +106,6 @@ const PlayerBar = ({
     toggleAutoplay,
     toggleFavorite,
     playSong,
-    playLocalFiles,
     pausePlayback,
     setPlaybackRate,
     setProgress,
@@ -313,6 +312,7 @@ const PlayerBar = ({
                 >
                   {sourcePillLabel}
                 </span>
+                <OfflinePinButton song={currentSong} showStatus />
               </div>
               <button
                 type="button"
@@ -346,6 +346,7 @@ const PlayerBar = ({
             >
               <HeartIcon size={16} filled={isFavorite} />
             </button>
+            <OfflinePinButton song={currentSong} compact />
           </>
         ) : (
           <div className="empty-state">Select a song to play</div>
@@ -509,35 +510,6 @@ const PlayerBar = ({
             Download
           </button>
         )}
-        <button
-          className="util-btn studio-tool-btn add-audio-btn"
-          type="button"
-          title="Add local FLAC, WAV, or MP3 files"
-          onClick={() => localFilesInputRef.current?.click()}
-          style={{
-            display: "inline-flex",
-            alignItems: "center",
-            marginRight: 12,
-            color: "var(--color-text-secondary)",
-            cursor: "pointer",
-            fontSize: "0.75rem",
-            whiteSpace: "nowrap",
-          }}
-        >
-          Add audio
-        </button>
-        <input
-          ref={localFilesInputRef}
-          type="file"
-          accept=".flac,.wav,.mp3,audio/flac,audio/wav,audio/mpeg"
-          multiple
-          aria-label="Add local FLAC, WAV, or MP3 files"
-          style={{ display: "none" }}
-          onChange={(event) => {
-            playLocalFiles(event.target.files);
-            event.target.value = "";
-          }}
-        />
         {/* Volume Control */}
         <div className="volume-control">
           <button
@@ -625,6 +597,7 @@ const PlayerBar = ({
                     >
                       <HeartIcon size={20} filled={isFavorite} />
                     </button>
+                    <OfflinePinButton song={currentSong} compact />
                   </div>
                   <div className="sheet-progress">
                     <div

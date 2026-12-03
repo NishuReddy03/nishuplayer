@@ -3,6 +3,7 @@ import Sidebar from "./components/Sidebar.jsx";
 import Topbar from "./components/Topbar.jsx";
 import SearchArea from "./components/SearchArea.jsx";
 import PlayerBar from "./components/PlayerBar.jsx";
+import OfflinePinButton from "./components/OfflinePinButton.jsx";
 import {
   AlbumDetailModal,
   AlbumShelf,
@@ -14,6 +15,11 @@ import { useMusicStoreWithActions } from "./store";
 import { useAudio } from "./hooks/useAudio.js";
 import { getFeedDateKey } from "./api.js";
 import { getTimeOfDayMood } from "./taste.js";
+import {
+  cacheTrackForOffline,
+  getOfflineTracks,
+  subscribeOfflineCache,
+} from "./utils/offlineCache.js";
 
 const App = () => {
   // Theme state
@@ -41,10 +47,12 @@ const App = () => {
   const [isSidebarCollapsed, setIsSidebarCollapsed] = React.useState(false);
   const [ambientRgb, setAmbientRgb] = React.useState("29, 185, 84");
   const [feedRefreshKey, setFeedRefreshKey] = React.useState(0);
+  const [librarySection, setLibrarySection] = React.useState("liked");
+  const [offlineSongs, setOfflineSongs] = React.useState([]);
   const feedDateRef = React.useRef(localStorage.getItem("nishu_feed_date"));
   const hiddenAtRef = React.useRef(null);
   const failedTrackIdsRef = React.useRef(new Set());
-  const localAudioInputRef = React.useRef(null);
+  const autoCachedTrackIdsRef = React.useRef(new Set());
 
   const refreshHomeFeed = React.useCallback(() => {
     const dateKey = getFeedDateKey();
@@ -96,8 +104,10 @@ const App = () => {
     freeMusicSongs,
     activeLanguage,
     playNext,
+    playPrevious,
+    togglePlayPause,
+    pausePlayback,
     skipFailedTrack,
-    playLocalFiles,
     setProgress,
     setVolume,
     playSong,
@@ -258,6 +268,21 @@ const App = () => {
     };
   }, [refreshHomeFeed]);
 
+  React.useEffect(() => {
+    let active = true;
+    const refreshOfflineTracks = () => {
+      getOfflineTracks().then((songs) => {
+        if (active) setOfflineSongs(songs);
+      }).catch((error) => console.warn("Could not load offline library:", error));
+    };
+    refreshOfflineTracks();
+    const unsubscribe = subscribeOfflineCache(refreshOfflineTracks);
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
+
   // Handle install button click
   const handleInstallClick = async () => {
     if (!deferredPrompt) return;
@@ -286,15 +311,7 @@ const App = () => {
       Punjabi: "punjabi",
     }[filter];
 
-    if (language) {
-      setSearchQuery("");
-      setActiveNav("home");
-      setLanguage(language, "home");
-      return;
-    }
-
-    setSearchQuery(filter === "Hip-Hop" ? "hip-hop" : "electronic");
-    setActiveNav("search");
+    setLanguage(language || "all", activeNav);
   };
 
   // Fetch collection when activeNav changes
@@ -302,22 +319,22 @@ const App = () => {
     if (activeNav === "home") {
       fetchTrending(activeLanguage);
       fetchNewReleases(activeLanguage);
-      fetchLatestReleases();
-      fetchFeaturedAlbums();
-      fetchFeaturedMusicians();
+      fetchLatestReleases(activeFilter);
+      fetchFeaturedAlbums(activeFilter);
+      fetchFeaturedMusicians(activeFilter);
     } else if (activeNav === "new-releases" || activeNav === "latest") {
-      fetchLatestReleases();
+      fetchLatestReleases(activeFilter);
       fetchNewReleases(activeLanguage);
     } else if (activeNav === "albums") {
-      fetchFeaturedAlbums();
+      fetchFeaturedAlbums(activeFilter);
     } else if (activeNav === "musicians") {
-      fetchFeaturedMusicians();
+      fetchFeaturedMusicians(activeFilter);
     } else if (activeNav === "trending" || activeNav === "top-charts") {
       fetchTrending(activeLanguage);
     } else if (activeNav === "free-music") {
       fetchFreeMusic();
     }
-  }, [activeNav, activeLanguage, languageRefreshKey, feedRefreshKey, fetchTrending, fetchNewReleases, fetchLatestReleases, fetchFeaturedAlbums, fetchFeaturedMusicians, fetchFreeMusic]);
+  }, [activeNav, activeLanguage, activeFilter, languageRefreshKey, feedRefreshKey, fetchTrending, fetchNewReleases, fetchLatestReleases, fetchFeaturedAlbums, fetchFeaturedMusicians, fetchFreeMusic]);
 
   React.useEffect(() => {
     if (activeNav === "home") fetchPersonalizedFeeds();
@@ -334,7 +351,7 @@ const App = () => {
   React.useEffect(() => {
     if (currentSong?.url) {
       console.log("Setting audio source for:", currentSong.title);
-      setAudioSource(currentSong.url);
+      setAudioSource(currentSong);
     } else if (currentSong && !currentSong.url) {
       console.warn("Current song has no URL, skipping...");
       skipFailedTrack();
@@ -367,6 +384,65 @@ const App = () => {
   React.useEffect(() => {
     if (audioRef.current) audioRef.current.playbackRate = playbackRate;
   }, [audioRef, playbackRate, currentSong]);
+
+  React.useEffect(() => {
+    if (!isPlaying || !currentSong || currentSong.local || !currentSong.duration) return;
+    if (progress * currentSong.duration < 15 || autoCachedTrackIdsRef.current.has(currentSong.id)) return;
+    autoCachedTrackIdsRef.current.add(currentSong.id);
+    cacheTrackForOffline(currentSong).catch((error) => {
+      console.warn("Could not auto-cache listened track:", error);
+    });
+  }, [currentSong, isPlaying, progress]);
+
+  React.useEffect(() => {
+    const mediaSession = navigator.mediaSession;
+    if (!mediaSession) return undefined;
+    if (!currentSong) {
+      mediaSession.metadata = null;
+      mediaSession.playbackState = "none";
+      return undefined;
+    }
+
+    if (typeof MediaMetadata !== "undefined") {
+      mediaSession.metadata = new MediaMetadata({
+        title: currentSong.title || "Unknown track",
+        artist: currentSong.artist || "Unknown artist",
+        album: currentSong.album || "NishuPlayer",
+        artwork: currentSong.image
+          ? [{ src: currentSong.image, sizes: "500x500", type: "image/jpeg" }]
+          : [],
+      });
+    }
+    mediaSession.playbackState = isPlaying ? "playing" : "paused";
+    const handlers = {
+      play: () => togglePlayPause(),
+      pause: () => pausePlayback(),
+      previoustrack: () => playPrevious(),
+      nexttrack: () => playNext(),
+      seekto: (details) => {
+        if (!audioRef.current || !Number.isFinite(details.seekTime) || !audioRef.current.duration) return;
+        const nextProgress = details.seekTime / audioRef.current.duration;
+        audioRef.current.currentTime = details.seekTime;
+        setProgress(Math.max(0, Math.min(1, nextProgress)));
+      },
+    };
+    Object.entries(handlers).forEach(([action, handler]) => {
+      try {
+        mediaSession.setActionHandler(action, handler);
+      } catch (error) {
+        console.warn(`Media Session action is unsupported (${action}):`, error);
+      }
+    });
+    return () => {
+      Object.keys(handlers).forEach((action) => {
+        try {
+          mediaSession.setActionHandler(action, null);
+        } catch (error) {
+          console.warn(`Could not clear Media Session action (${action}):`, error);
+        }
+      });
+    };
+  }, [audioRef, currentSong, isPlaying, playNext, playPrevious, pausePlayback, setProgress, togglePlayPause]);
 
   // Handle progress updates from audio element
   const handleAudioProgress = React.useCallback(() => {
@@ -443,13 +519,6 @@ const App = () => {
   const handleSearchSelection = (query) => {
     setSearchQuery(query);
     setActiveNav("search");
-  };
-
-  const openLocalAudioPicker = () => localAudioInputRef.current?.click();
-  const handleLocalAudioSelection = (event) => {
-    const files = Array.from(event.target.files || []);
-    if (files.length) playLocalFiles(files);
-    event.target.value = "";
   };
 
   const openAlbum = (album) => {
@@ -664,17 +733,41 @@ const App = () => {
         );
       case "liked":
         return <SongListView title="Library · Liked Songs" songs={favoriteSongs} onPlay={(s) => playSong(s, favoriteSongs)} onOpenMusician={openMusician} onOpenAlbum={openAlbum} />;
-      case "library":
+      case "library": {
+        const libraryContent = {
+          liked: <SongListView title="Liked Songs" songs={favoriteSongs} onPlay={(s) => playSong(s, favoriteSongs)} onOpenMusician={openMusician} onOpenAlbum={openAlbum} />,
+          offline: <SongListView title="Offline Ready" songs={offlineSongs} onPlay={(s) => playSong(s, offlineSongs)} onOpenMusician={openMusician} onOpenAlbum={openAlbum} emptyMessage="Pin a track or listen for 15 seconds to save it for offline playback." />,
+          history: <SongListView title="Recently Played" songs={history} onPlay={(s) => playSong(s, history)} onOpenMusician={openMusician} onOpenAlbum={openAlbum} />,
+        };
         return (
           <div className="page-content library-view">
-            <div className="page-heading library-heading">
-              <div><p className="eyebrow">YOUR COLLECTION</p><h1 className="section-title">Library</h1></div>
-              <button type="button" className="local-files-action" onClick={openLocalAudioPicker}>Local High-Res Files</button>
+            <div className="page-heading">
+              <p className="eyebrow">YOUR COLLECTION</p>
+              <h1 className="section-title">Library</h1>
             </div>
-            <SongListView title="Liked Songs" songs={favoriteSongs} onPlay={(s) => playSong(s, favoriteSongs)} onOpenMusician={openMusician} onOpenAlbum={openAlbum} />
-            <SongListView title="Recently Played" songs={history} onPlay={(s) => playSong(s, history)} onOpenMusician={openMusician} onOpenAlbum={openAlbum} />
+            <div className="library-tabs" role="tablist" aria-label="Library sections">
+              {[["liked", "Liked"], ["offline", "Offline Ready"], ["history", "History"]].map(([id, label]) => (
+                <button
+                  type="button"
+                  role="tab"
+                  id={`library-tab-${id}`}
+                  aria-controls="library-panel"
+                  aria-selected={librarySection === id}
+                  className={`library-tab ${librarySection === id ? "active" : ""}`}
+                  key={id}
+                  onClick={() => setLibrarySection(id)}
+                >
+                  {label}
+                  {id === "offline" && <span>{offlineSongs.length}</span>}
+                </button>
+              ))}
+            </div>
+            <div id="library-panel" role="tabpanel" aria-labelledby={`library-tab-${librarySection}`}>
+              {libraryContent[librarySection]}
+            </div>
           </div>
         );
+      }
       case "history":
         return <SongListView title="History" songs={history} onPlay={(s) => playSong(s, history)} onOpenMusician={openMusician} onOpenAlbum={openAlbum} />;
       case "search":
@@ -692,19 +785,8 @@ const App = () => {
           setActiveNav={setActiveNav}
           collapsed={isSidebarCollapsed}
           onToggleCollapse={() => setIsSidebarCollapsed((collapsed) => !collapsed)}
-          onPickLocalFiles={openLocalAudioPicker}
         />
       </div>
-
-      <input
-        ref={localAudioInputRef}
-        className="local-audio-input"
-        type="file"
-        accept=".mp3,.flac,.wav,.m4a,audio/mpeg,audio/flac,audio/wav,audio/mp4,audio/x-m4a"
-        multiple
-        onChange={handleLocalAudioSelection}
-        aria-label="Choose local audio files"
-      />
 
       <div className="topbar-area">
         <Topbar
@@ -880,6 +962,7 @@ const QuickPickGrid = ({ songs, currentSong, isPlaying, onPlay, onOpenMusician, 
                 <button type="button" className="quick-pick-title" onClick={() => onPlay(song)}>{song.title}</button>
                 <button type="button" className="quick-pick-artist" onClick={() => onOpenMusician({ id: song.artistId, name: song.artist, source: song.source })}>{song.artist}</button>
               </div>
+              <OfflinePinButton song={song} compact />
               {isCurrent && <span className="quick-pick-equalizer" aria-label="Now playing"><i /><i /><i /></span>}
             </article>
           );
@@ -976,6 +1059,7 @@ const TrackCarousel = ({ title, subtitle, songs, loading, onPlay, onOpenMusician
             <button type="button" className="track-tile-title" onClick={() => onPlay(song)}>{song.title}</button>
             <button type="button" className="track-tile-artist" onClick={() => onOpenMusician?.({ id: song.artistId, name: song.artist, source: song.source })}>{song.artist}</button>
             {song.albumId && <button type="button" className="track-tile-artist" onClick={() => onOpenAlbum?.({ id: song.albumId, title: song.album, artist: song.artist, artistId: song.artistId, image: song.image, source: song.source })}>{song.album}</button>}
+            <OfflinePinButton song={song} compact />
           </article>
         ))}
       </div>
@@ -1008,6 +1092,7 @@ const TopCharts = ({ songs, loading, onPlay, onViewAll, onOpenMusician }) => (
               <button type="button" onClick={() => onPlay(song)}><strong>{song.title}</strong></button>
               <button type="button" onClick={() => onOpenMusician?.({ id: song.artistId, name: song.artist, source: song.source })}><small>{song.artist}</small></button>
             </span>
+            <OfflinePinButton song={song} compact />
             <button type="button" className="chart-play" aria-label={`Play ${song.title}`} onClick={() => onPlay(song)}>▶</button>
           </div>
         ))}
@@ -1080,13 +1165,13 @@ const TopArtists = ({ songs, onOpenMusician }) => {
 };
 
 // Generic list view for Liked/History
-const SongListView = ({ title, songs, onPlay, onOpenMusician, onOpenAlbum }) => {
+const SongListView = ({ title, songs, onPlay, onOpenMusician, onOpenAlbum, emptyMessage }) => {
   return (
     <div className="main-area-content">
       <div className="search-results-section">
         {title && <h2 className="section-title">{title}</h2>}
         {songs.length === 0 ? (
-          <div className="empty-message">Nothing here yet. Start listening!</div>
+          <div className="empty-message">{emptyMessage || "Nothing here yet. Start listening!"}</div>
         ) : (
           <div className="songs-grid">
             {songs.map((song) => (
@@ -1116,6 +1201,7 @@ const SongListView = ({ title, songs, onPlay, onOpenMusician, onOpenAlbum }) => 
                   <span className="song-source-badge">
                     {song.source || (song.local ? "Local" : "Open Music")}
                   </span>
+                  <OfflinePinButton song={song} compact />
                 </div>
               </div>
             ))}

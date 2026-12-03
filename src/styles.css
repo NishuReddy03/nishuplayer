@@ -2810,10 +2810,6 @@ h3 {
     font-size: clamp(0.56rem, 2.2vw, 0.68rem);
   }
 
-  .sidebar-local-files {
-    display: none;
-  }
-
   .now-playing-overlay {
     position: fixed;
     z-index: 120;
@@ -2825,108 +2821,128 @@ h3 {
     backdrop-filter: blur(20px);
   }
 
-  .local-audio-input {
-    display: none;
-  }
-
-  .sidebar-local-files {
-    display: flex;
-    min-width: 0;
-    min-height: 46px;
-    align-items: center;
-    gap: 12px;
-    margin: auto 16px 0;
-    padding: 0 12px;
-    overflow: hidden;
-    border: 1px solid var(--color-border);
-    border-radius: 12px;
-    background: var(--surface-card);
-    color: var(--color-text-secondary);
-    text-align: left;
-    font-size: 0.75rem;
-    font-weight: 750;
-    white-space: nowrap;
-  }
-
-  .sidebar-local-files:hover {
-    border-color: rgb(var(--ambient-rgb) / 0.45);
-    color: var(--color-text-primary);
-  }
-
-  .sidebar-local-files span {
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .sidebar.is-collapsed .sidebar-local-files {
-    justify-content: center;
-    margin-right: 4px;
-    margin-left: 4px;
-    padding: 0;
-  }
-
-  .sidebar.is-collapsed .sidebar-local-files span {
-    display: none;
-  }
-
-  .local-files-action {
-    min-height: 44px;
-    padding: 0 18px;
-    border: 1px solid var(--color-border);
-    border-radius: 999px;
-    background: var(--surface-card);
-    color: var(--color-text-primary);
-    font-size: 0.78rem;
-    font-weight: 750;
-  }
-
-  .local-files-action:hover {
-    border-color: rgb(var(--ambient-rgb) / 0.5);
-    background: color-mix(in srgb, var(--surface-card), rgb(var(--ambient-rgb) / 0.12));
-  }
-
-  .musician-bio-tags {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 7px;
-    padding: 0 32px 16px;
-  }
-
-  .musician-bio-tags span {
-    padding: 5px 10px;
-    border: 1px solid var(--color-border);
-    border-radius: 999px;
-    background: var(--surface-card);
-    color: var(--color-text-secondary);
-    font-size: 0.68rem;
-    font-weight: 700;
-  }
-
-  .musician-disambiguation {
-    margin-top: 6px;
-    color: var(--color-text-muted);
-    font-size: 0.74rem;
-  }
-
-  @media (max-width: 600px) {
-    .library-heading {
-      align-items: flex-start;
-    }
-
-    .library-heading .local-files-action {
-      padding: 0 12px;
-      font-size: 0.7rem;
-    }
-
-    .musician-bio-tags {
-      padding-right: 18px;
-      padding-left: 18px;
-    }
-  }
 }
 
 .browse-shelf {
   min-width: 0;
+}
+
+.offline-pin-button {
+  display: inline-flex;
+  min-width: 44px;
+  min-height: 38px;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 0 10px;
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  background: var(--surface-card);
+  color: var(--color-text-secondary);
+  font-size: 0.68rem;
+  font-weight: 750;
+  white-space: nowrap;
+}
+
+.offline-pin-button:hover,
+.offline-pin-button.is-pinned {
+  border-color: rgb(var(--ambient-rgb) / 0.5);
+  color: var(--color-primary);
+}
+
+.offline-pin-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.offline-pin-button.compact {
+  width: 36px;
+  min-width: 36px;
+  min-height: 36px;
+  flex: 0 0 36px;
+  padding: 0;
+  border-radius: 50%;
+  font-size: 0.92rem;
+}
+
+.offline-pin-button.show-status {
+  min-width: 0;
+  min-height: 28px;
+  gap: 5px;
+  padding: 0 7px;
+  border: 0;
+  background: transparent;
+  font-size: 0.62rem;
+}
+
+.offline-pin-button.show-status span:last-child {
+  max-width: 74px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.library-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.library-tab {
+  display: inline-flex;
+  min-height: 44px;
+  align-items: center;
+  gap: 8px;
+  padding: 0 14px;
+  border-bottom: 2px solid transparent;
+  color: var(--color-text-secondary);
+  font-size: 0.78rem;
+  font-weight: 750;
+}
+
+.library-tab.active {
+  border-bottom-color: var(--color-primary);
+  color: var(--color-primary);
+}
+
+.library-tab > span {
+  display: inline-grid;
+  min-width: 20px;
+  height: 20px;
+  place-items: center;
+  border-radius: 999px;
+  background: var(--color-bg-highlight);
+  font-variant-numeric: tabular-nums;
+}
+
+.time-text,
+.sheet-time-row,
+.chart-rank,
+.album-track-row > span:last-child {
+  font-variant-numeric: tabular-nums;
+}
+
+.musician-bio-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  padding: 0 32px 16px;
+}
+
+.musician-bio-tags span {
+  padding: 5px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  background: var(--surface-card);
+  color: var(--color-text-secondary);
+  font-size: 0.68rem;
+  font-weight: 700;
+}
+
+.musician-disambiguation {
+  margin-top: 6px;
+  color: var(--color-text-muted);
+  font-size: 0.74rem;
 }
 
 .entity-carousel {

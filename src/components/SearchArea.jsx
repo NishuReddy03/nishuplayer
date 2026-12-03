@@ -2,6 +2,7 @@ import React from "react";
 import { useMusicStoreWithActions } from "../store";
 import { searchSongs } from "../api";
 import { AlbumShelf, CoverImage, MusicianShelf } from "./BrowseViews.jsx";
+import OfflinePinButton from "./OfflinePinButton.jsx";
 
 // Search Icon
 const SearchIcon = ({ size = 24 }) => (
@@ -137,6 +138,7 @@ const SearchArea = ({ searchQuery, onOpenAlbum, onOpenMusician }) => {
                 <span className="song-source-badge">
                   {song.source || (song.id?.startsWith("jam-") ? "Jamendo" : "Open Audio")}
                 </span>
+                <OfflinePinButton song={song} compact />
               </div>
             </div>
           ))}

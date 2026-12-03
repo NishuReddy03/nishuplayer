@@ -49,7 +49,6 @@ const Sidebar = ({
   setActiveNav,
   collapsed = false,
   onToggleCollapse,
-  onPickLocalFiles,
 }) => {
   const handleNavClick = (nav) => {
     setActiveNav(nav);
@@ -100,15 +99,6 @@ const Sidebar = ({
           ))}
         </ul>
       </div>
-      <button
-        type="button"
-        className="sidebar-local-files"
-        onClick={onPickLocalFiles}
-        title="Local High-Res Files"
-      >
-        <MusicIcon size={20} />
-        <span>Local High-Res Files</span>
-      </button>
     </div>
   );
 };

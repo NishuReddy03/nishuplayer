@@ -1,4 +1,8 @@
 import React from "react";
+import {
+  getOfflineAudioObjectUrl,
+  releaseOfflineAudioObjectUrl,
+} from "../utils/offlineCache.js";
 
 export const EQ_PRESETS = {
   Flat: [0, 0, 0, 0, 0],
@@ -29,6 +33,9 @@ export const useAudio = () => {
   const bypassWebAudioRef = React.useRef(false);
   const volumeRef = React.useRef(1);
   const audioErrorHandlerRef = React.useRef(null);
+  const sourceRequestIdRef = React.useRef(0);
+  const offlineSourceUrlRef = React.useRef("");
+  const sourceReadyPromiseRef = React.useRef(Promise.resolve());
 
   const [isAudioContextReady, setIsAudioContextReady] = React.useState(false);
   const [isMobileAudioBlocked, setIsMobileAudioBlocked] = React.useState(false);
@@ -57,10 +64,14 @@ export const useAudio = () => {
     try {
       sourceNodeRef.current = context.createMediaElementSource(audio);
       sourceNodeRef.current.connect(eqNodesRef.current[0]);
-      gainNodeRef.current.gain.value = audio.volume * 0.7079;
+      gainNodeRef.current.gain.value = audio.volume * 0.5;
       audio.volume = 1;
     } catch (error) {
       console.warn("Web Audio connection failed; using native audio playback.", error);
+      bypassWebAudioRef.current = true;
+      audio.dataset.nativeFallback = "true";
+      audio.removeAttribute("crossorigin");
+      audio.load();
     }
   }, []);
 
@@ -91,21 +102,21 @@ export const useAudio = () => {
       analyserNodeRef.current.smoothingTimeConstant = 0.82;
 
       compressorNodeRef.current = audioContextRef.current.createDynamicsCompressor();
-      compressorNodeRef.current.threshold.value = -3;
-      compressorNodeRef.current.knee.value = 12;
-      compressorNodeRef.current.ratio.value = 12;
+      compressorNodeRef.current.threshold.value = -12;
+      compressorNodeRef.current.knee.value = 6;
+      compressorNodeRef.current.ratio.value = 6;
       compressorNodeRef.current.attack.value = 0.003;
-      compressorNodeRef.current.release.value = 0.18;
+      compressorNodeRef.current.release.value = 0.15;
 
       eqNodesRef.current.forEach((node, index) => {
         node.gain.value = EQ_PRESETS.Flat[index];
         if (index < eqNodesRef.current.length - 1) node.connect(eqNodesRef.current[index + 1]);
       });
-      eqNodesRef.current[eqNodesRef.current.length - 1].connect(analyserNodeRef.current);
-      analyserNodeRef.current.connect(compressorNodeRef.current);
-      compressorNodeRef.current.connect(gainNodeRef.current);
+      eqNodesRef.current[eqNodesRef.current.length - 1].connect(compressorNodeRef.current);
+      compressorNodeRef.current.connect(analyserNodeRef.current);
+      analyserNodeRef.current.connect(gainNodeRef.current);
       gainNodeRef.current.connect(audioContextRef.current.destination);
-      gainNodeRef.current.gain.value = 0.7079;
+      gainNodeRef.current.gain.value = 0.5;
 
       setIsUsingWebAudio(true);
       return true;
@@ -209,7 +220,7 @@ export const useAudio = () => {
             try {
               sourceNodeRef.current.disconnect();
               sourceNodeRef.current.connect(gainNodeRef.current);
-              gainNodeRef.current.gain.value = volumeRef.current * 0.7079;
+              gainNodeRef.current.gain.value = volumeRef.current * 0.5;
             } catch (error) {
               console.warn("Could not bypass the equalizer for this stream:", error);
             }
@@ -233,6 +244,10 @@ export const useAudio = () => {
       if (audioRef.current) {
         audioRef.current.pause();
         audioRef.current.src = "";
+        if (offlineSourceUrlRef.current) {
+          releaseOfflineAudioObjectUrl(offlineSourceUrlRef.current);
+          offlineSourceUrlRef.current = "";
+        }
         audioRef.current.removeEventListener("canplay", connectAudioSource);
         if (audioErrorHandlerRef.current) audioRef.current.removeEventListener("error", audioErrorHandlerRef.current);
         audioErrorHandlerRef.current = null;
@@ -248,25 +263,53 @@ export const useAudio = () => {
   }, [connectAudioSource, isMobile]);
 
   // Set audio source
-  const setAudioSource = React.useCallback((url) => {
-    if (!audioRef.current || !url) return;
+  const setAudioSource = React.useCallback((source) => {
+    const song = typeof source === "string" ? { url: source } : source;
+    if (!audioRef.current || !song?.url) return;
+    const requestId = ++sourceRequestIdRef.current;
+    audioRef.current.pause();
+    sourceReadyPromiseRef.current = (async () => {
+      let playbackUrl = song.url.replace(/^http:\/\//i, "https://");
+      let nextOfflineSourceUrl = "";
 
-    // Ensure URL is HTTPS to avoid mixed-content blocks on mobile
-    const secureUrl = url.replace(/^http:\/\//i, "https://");
-    if (bypassWebAudioRef.current && sourceNodeRef.current && eqNodesRef.current[0]) {
-      try {
-        sourceNodeRef.current.disconnect();
-        sourceNodeRef.current.connect(eqNodesRef.current[0]);
-      } catch (error) {
-        console.warn("Could not reconnect the equalizer for this stream:", error);
+      if (!song.url.startsWith("blob:") && navigator.onLine === false && "caches" in globalThis) {
+        try {
+          const cachedUrl = await getOfflineAudioObjectUrl(song.url, song.id);
+          if (cachedUrl) {
+            playbackUrl = cachedUrl;
+            nextOfflineSourceUrl = song.url;
+          } else {
+            console.warn(`Track is not available offline: ${song.title || song.url}`);
+          }
+        } catch (error) {
+          console.warn("Could not resolve offline audio; using the network source:", error);
+        }
       }
-    }
-    bypassWebAudioRef.current = false;
-    nativeFallbackUrlRef.current = "";
-    delete audioRef.current.dataset.nativeFallback;
-    audioRef.current.crossOrigin = "anonymous";
-    audioRef.current.src = secureUrl;
-    audioRef.current.load();
+
+      if (requestId !== sourceRequestIdRef.current || !audioRef.current) {
+        if (nextOfflineSourceUrl) releaseOfflineAudioObjectUrl(nextOfflineSourceUrl);
+        return;
+      }
+      if (offlineSourceUrlRef.current && offlineSourceUrlRef.current !== nextOfflineSourceUrl) {
+        releaseOfflineAudioObjectUrl(offlineSourceUrlRef.current);
+      }
+      offlineSourceUrlRef.current = nextOfflineSourceUrl;
+      if (bypassWebAudioRef.current && sourceNodeRef.current && eqNodesRef.current[0]) {
+        try {
+          sourceNodeRef.current.disconnect();
+          sourceNodeRef.current.connect(eqNodesRef.current[0]);
+        } catch (error) {
+          console.warn("Could not reconnect the equalizer for this stream:", error);
+        }
+      }
+      bypassWebAudioRef.current = false;
+      nativeFallbackUrlRef.current = "";
+      delete audioRef.current.dataset.nativeFallback;
+      audioRef.current.crossOrigin = "anonymous";
+      audioRef.current.src = playbackUrl;
+      audioRef.current.load();
+    })();
+    return sourceReadyPromiseRef.current;
   }, []);
 
   // Play audio with user interaction handling
@@ -275,6 +318,7 @@ export const useAudio = () => {
       console.error("No audio element available");
       return false;
     }
+    await sourceReadyPromiseRef.current;
 
     // AudioContext must be resumed by the user's play interaction on each platform.
     if (isMobile) {
@@ -384,7 +428,7 @@ export const useAudio = () => {
 
     if (sourceNodeRef.current && gainNodeRef.current) {
       try {
-        gainNodeRef.current.gain.value = clampedVolume * 0.7079;
+        gainNodeRef.current.gain.value = clampedVolume * 0.5;
       } catch (error) {
         console.error("Failed to set Web Audio volume:", error);
         if (audioRef.current) {

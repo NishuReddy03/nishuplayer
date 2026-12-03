@@ -1,6 +1,7 @@
 // Music Player Store with Zustand-like pattern
 import React from "react";
 import { buildTasteProfile, normalizeTastePreferences } from "./taste.js";
+import { pinTrackOffline } from "./utils/offlineCache.js";
 
 let trendingRequestId = 0;
 let newReleasesRequestId = 0;
@@ -247,46 +248,6 @@ export const musicStore = createStore((setState, getState) => {
       }
     },
 
-    // Action: Play local audio files selected by the user
-    playLocalFiles: (files) => {
-      const songs = Array.from(files || [])
-        .filter((file) => {
-          if (typeof File === "undefined" || !(file instanceof File)) return false;
-          const extension = file.name.split(".").pop()?.toLowerCase();
-          return ["flac", "wav", "mp3", "m4a"].includes(extension)
-            || /audio\/(flac|wav|wave|x-wav|mpeg|mp4|x-m4a|aac)/i.test(file.type);
-        })
-        .map((file, index) => {
-          const extension = file.name.split(".").pop()?.toLowerCase();
-          const format = ({
-            flac: "FLAC",
-            wav: "WAV",
-            mp3: "MP3",
-            m4a: "M4A",
-          })[extension] || (/flac/i.test(file.type) ? "FLAC" : /wav/i.test(file.type) ? "WAV" : /mp4|m4a|aac/i.test(file.type) ? "M4A" : "MP3");
-          const title = file.name.replace(/\.[^.]+$/, "") || file.name;
-
-          return {
-            id: `local-${Date.now()}-${index}-${file.name}`,
-            local: true,
-            title,
-            artist: "Local audio",
-            album: "Local files",
-            duration: 0,
-            image: "",
-            url: URL.createObjectURL(file),
-            audioQuality: {
-              bitrate: 0,
-              format,
-              lossless: format === "FLAC" || format === "WAV",
-            },
-            language: "local",
-          };
-        });
-
-      if (songs.length > 0) getState().playSong(songs[0], songs);
-    },
-
     // Action: Play previous song
     playPrevious: () => {
       const state = getState();
@@ -343,8 +304,10 @@ export const musicStore = createStore((setState, getState) => {
     // Action: Toggle favorite
     toggleFavorite: (song) => {
       if (!song) return;
+      let shouldAutoCache = false;
       setState((state) => {
         const isFavorite = state.favoriteSongs.some((s) => s.id === song.id);
+        shouldAutoCache = !isFavorite;
         const newFavorites = isFavorite
           ? state.favoriteSongs.filter((s) => s.id !== song.id)
           : [...state.favoriteSongs, song];
@@ -353,6 +316,11 @@ export const musicStore = createStore((setState, getState) => {
         const tasteProfile = persistTasteProfile({ ...state, favoriteSongs: newFavorites });
         return { favoriteSongs: newFavorites, tasteProfile };
       });
+      if (shouldAutoCache) {
+        pinTrackOffline(song).catch((error) => {
+          console.warn("Could not cache favorited track for offline listening:", error);
+        });
+      }
     },
 
     // Action: Toggle autoplay
@@ -394,12 +362,12 @@ export const musicStore = createStore((setState, getState) => {
       }
     },
 
-    fetchLatestReleases: async () => {
+    fetchLatestReleases: async (filter = "All") => {
       const requestId = ++latestRequestId;
       setState({ isLatestReleasesLoading: true });
       try {
         const { getLatestReleases } = await import("./api");
-        const songs = await getLatestReleases();
+        const songs = await getLatestReleases({ filter });
         if (requestId === latestRequestId) {
           setState({ latestReleases: songs, isLatestReleasesLoading: false });
         }
@@ -411,12 +379,12 @@ export const musicStore = createStore((setState, getState) => {
       }
     },
 
-    fetchFeaturedAlbums: async () => {
+    fetchFeaturedAlbums: async (filter = "All") => {
       const requestId = ++albumsRequestId;
       setState({ isAlbumsLoading: true });
       try {
         const { getFeaturedAlbums } = await import("./api");
-        const albums = await getFeaturedAlbums();
+        const albums = await getFeaturedAlbums({ filter });
         if (requestId === albumsRequestId) setState({ featuredAlbums: albums, isAlbumsLoading: false });
       } catch (error) {
         console.error("Fetch featured albums failed:", error);
@@ -424,12 +392,12 @@ export const musicStore = createStore((setState, getState) => {
       }
     },
 
-    fetchFeaturedMusicians: async () => {
+    fetchFeaturedMusicians: async (filter = "All") => {
       const requestId = ++musiciansRequestId;
       setState({ isMusiciansLoading: true });
       try {
         const { getFeaturedMusicians } = await import("./api");
-        const musicians = await getFeaturedMusicians();
+        const musicians = await getFeaturedMusicians({ filter });
         if (requestId === musiciansRequestId) setState({ featuredMusicians: musicians, isMusiciansLoading: false });
       } catch (error) {
         console.error("Fetch featured musicians failed:", error);
@@ -579,7 +547,6 @@ export const useMusicStoreWithActions = () => {
   const state = useMusicStore();
   const actions = useMusicStore((s) => ({
     playSong: s.playSong,
-    playLocalFiles: s.playLocalFiles,
     playNext: s.playNext,
     skipTrack: s.skipTrack,
     skipFailedTrack: s.skipFailedTrack,
