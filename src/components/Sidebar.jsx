@@ -1,25 +1,8 @@
-import React from "react";
-
 // Home Icon
 const HomeIcon = ({ size = 24 }) => (
   <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
     <path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
     <polyline points="9 22 9 12 15 12 15 22" />
-  </svg>
-);
-
-// Search Icon
-const SearchIcon = ({ size = 24 }) => (
-  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-    <circle cx="11" cy="11" r="8" />
-    <path d="m21 21-4.35-4.35" />
-  </svg>
-);
-
-// Library Icon
-const LibraryIcon = ({ size = 24 }) => (
-  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-    <path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2zM22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z" />
   </svg>
 );
 
@@ -61,87 +44,45 @@ const MusicIcon = ({ size = 24 }) => (
   </svg>
 );
 
-const Sidebar = ({ activeNav, setActiveNav, onNavClick }) => {
+const Sidebar = ({ activeNav, setActiveNav }) => {
   const handleNavClick = (nav) => {
     setActiveNav(nav);
-    if (onNavClick) onNavClick();
   };
+  const navItems = [
+    { id: "home", label: "Home", icon: HomeIcon },
+    { id: "new-releases", label: "New Releases", icon: PlusIcon },
+    { id: "top-charts", label: "Top Charts", icon: GlobeIcon },
+    { id: "liked", label: "Liked Songs", icon: HeartIcon },
+    { id: "history", label: "History", icon: HistoryIcon },
+    { id: "free-music", label: "Free Catalog", icon: MusicIcon },
+  ];
+
   return (
     <div className="sidebar">
       <div className="logo-container">
         <h2 onClick={() => handleNavClick("home")} style={{ cursor: "pointer" }}>NishuPlayer</h2>
       </div>
-
       <div className="nav-section">
+        <h3 className="nav-section-title">Your Music</h3>
         <ul>
-          <li
-            className={`nav-item ${activeNav === "home" ? "active" : ""}`}
-            onClick={() => handleNavClick("home")}
-          >
-            <HomeIcon size={24} />
-            <span>Home</span>
-          </li>
-          <li
-            className={`nav-item ${activeNav === "search" ? "active" : ""}`}
-            onClick={() => handleNavClick("search")}
-          >
-            <SearchIcon size={24} />
-            <span>Search</span>
-          </li>
-          <li
-            className={`nav-item ${activeNav === "library" ? "active" : ""}`}
-            onClick={() => handleNavClick("library")}
-          >
-            <LibraryIcon size={24} />
-            <span>Your Library</span>
-          </li>
-        </ul>
-      </div>
-
-      <div className="nav-section">
-        <h3 className="nav-section-title">Your Collections</h3>
-        <ul>
-          <li
-            className={`nav-item ${activeNav === "liked" ? "active" : ""}`}
-            onClick={() => handleNavClick("liked")}
-          >
-            <HeartIcon size={24} />
-            <span>Liked Songs</span>
-          </li>
-          <li
-            className={`nav-item ${activeNav === "history" ? "active" : ""}`}
-            onClick={() => handleNavClick("history")}
-          >
-            <HistoryIcon size={24} />
-            <span>Recently Played</span>
-          </li>
-        </ul>
-      </div>
-
-      <div className="nav-section">
-        <h3 className="nav-section-title">Explore</h3>
-        <ul>
-          <li
-            className={`nav-item ${activeNav === "trending" ? "active" : ""}`}
-            onClick={() => handleNavClick("trending")}
-          >
-            <GlobeIcon size={24} />
-            <span>Trending Now</span>
-          </li>
-          <li
-            className={`nav-item ${activeNav === "new-releases" ? "active" : ""}`}
-            onClick={() => handleNavClick("new-releases")}
-          >
-            <PlusIcon size={24} />
-            <span>New Releases</span>
-          </li>
-          <li
-            className={`nav-item ${activeNav === "free-music" ? "active" : ""}`}
-            onClick={() => handleNavClick("free-music")}
-          >
-            <MusicIcon size={24} />
-            <span>Open Music</span>
-          </li>
+          {navItems.map(({ id, label, icon: Icon }) => (
+            <li
+              key={id}
+              className={`nav-item ${activeNav === id ? "active" : ""}`}
+              onClick={() => handleNavClick(id)}
+              role="button"
+              tabIndex={0}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" || event.key === " ") {
+                  event.preventDefault();
+                  handleNavClick(id);
+                }
+              }}
+            >
+              <Icon size={21} />
+              <span>{label}</span>
+            </li>
+          ))}
         </ul>
       </div>
     </div>

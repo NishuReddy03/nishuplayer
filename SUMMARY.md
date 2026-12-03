@@ -100,7 +100,7 @@ src/
 ├── App.jsx                     # Main app component
 ├── styles.css                 # Complete styling
 ├── store.js                   # State management
-├── api.js                     # JioSaavn API integration
+├── api.js                     # Audius, Jamendo, and Internet Archive APIs
 ├── components/
 │   ├── PlayerBar.jsx          # Player controls (fixed)
 │   ├── SearchArea.jsx         # Search results (fixed)
@@ -142,7 +142,7 @@ Audio Element → Web Audio API Source →
 
 ## 📊 Feature Checklist
 
-- ✅ Search songs from JioSaavn
+- ✅ Search songs from open-music providers
 - ✅ Play/Pause with proper state
 - ✅ Previous/Next track navigation
 - ✅ Progress bar with click-to-seek

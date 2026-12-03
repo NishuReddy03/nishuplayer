@@ -1,7 +1,7 @@
 # NishuPlayer - Fixed Music Player
 
 ## Overview
-A high-quality, feature-rich music player built with React and the Web Audio API. This player fetches songs from the JioSaavn API and provides a professional music listening experience with equalizer support, favorites management, and theme switching.
+A high-quality, feature-rich music player built with React and the Web Audio API. It discovers music from Audius, Jamendo, and the Internet Archive, with equalizer support, favorites management, and theme switching.
 
 ## All Issues Fixed
 
@@ -145,14 +145,14 @@ A high-quality, feature-rich music player built with React and the Web Audio API
 - **PlayerBar**: Complete player controls with progress, volume, and EQ
 
 ### API Integration (`src/api.js`)
-- JioSaavn API for song search
-- Fetches high-quality audio URLs
-- Album art and metadata retrieval
+- Audius node discovery for high-quality search and trending streams
+- Jamendo MP3 track search and language filters
+- Internet Archive audio search and metadata
 
 ## Features
 
 ✅ **Search & Discovery**
-- Real-time song search from JioSaavn
+- Real-time song search across Audius, Jamendo, and Internet Archive
 - Search results with album art
 - Click to play any song
 

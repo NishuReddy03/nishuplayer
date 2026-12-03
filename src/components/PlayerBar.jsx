@@ -65,6 +65,8 @@ const AutoplayIcon = ({ size = 24, active = false }) => (
 );
 
 const PlayerBar = ({
+  activeNav,
+  onNavigate,
   analyserNode,
   eqPreset,
   eqPresets = [],
@@ -76,8 +78,10 @@ const PlayerBar = ({
   const localFilesInputRef = React.useRef(null);
   const sleepTimerRef = React.useRef(null);
   const visualizerRef = React.useRef(null);
+  const sheetVisualizerRef = React.useRef(null);
   const {
     currentSong,
+    queue,
     isPlaying,
     volume,
     playbackRate,
@@ -95,6 +99,7 @@ const PlayerBar = ({
     toggleRepeat,
     toggleAutoplay,
     toggleFavorite,
+    playSong,
     playLocalFiles,
     pausePlayback,
     setPlaybackRate,
@@ -133,44 +138,46 @@ const PlayerBar = ({
   }, [isNowPlayingOpen]);
 
   React.useEffect(() => {
-    const canvas = visualizerRef.current;
-    if (!canvas || !analyserNode || !isPlaying) return undefined;
+    const canvases = [visualizerRef.current, sheetVisualizerRef.current].filter(Boolean);
+    if (!canvases.length || !analyserNode || !isPlaying) return undefined;
 
-    const context = canvas.getContext("2d");
-    if (!context) return undefined;
     const frequencyData = new Uint8Array(analyserNode.frequencyBinCount);
     let animationFrame = 0;
 
     const draw = () => {
-      const bounds = canvas.getBoundingClientRect();
-      const pixelRatio = window.devicePixelRatio || 1;
-      if (canvas.width !== Math.round(bounds.width * pixelRatio) || canvas.height !== Math.round(bounds.height * pixelRatio)) {
-        canvas.width = Math.round(bounds.width * pixelRatio);
-        canvas.height = Math.round(bounds.height * pixelRatio);
-      }
-
-      context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
-      context.clearRect(0, 0, bounds.width, bounds.height);
       analyserNode.getByteFrequencyData(frequencyData);
-      const bars = Math.min(48, Math.floor(bounds.width / 4));
-      const gap = 2;
-      const barWidth = bars ? Math.max(1, (bounds.width - gap * (bars - 1)) / bars) : 0;
-      const gradient = context.createLinearGradient(0, bounds.height, 0, 0);
-      gradient.addColorStop(0, "#1db954");
-      gradient.addColorStop(1, "#80ffbd");
-      context.fillStyle = gradient;
+      canvases.forEach((canvas) => {
+        const bounds = canvas.getBoundingClientRect();
+        const context = canvas.getContext("2d");
+        if (!context || !bounds.width || !bounds.height) return;
+        const pixelRatio = window.devicePixelRatio || 1;
+        if (canvas.width !== Math.round(bounds.width * pixelRatio) || canvas.height !== Math.round(bounds.height * pixelRatio)) {
+          canvas.width = Math.round(bounds.width * pixelRatio);
+          canvas.height = Math.round(bounds.height * pixelRatio);
+        }
 
-      for (let index = 0; index < bars; index += 1) {
-        const frequencyIndex = Math.floor(((index + 1) / bars) ** 2 * (frequencyData.length - 1));
-        const height = Math.max(2, (frequencyData[frequencyIndex] / 255) * bounds.height);
-        context.fillRect(index * (barWidth + gap), bounds.height - height, barWidth, height);
-      }
+        context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+        context.clearRect(0, 0, bounds.width, bounds.height);
+        const bars = Math.min(48, Math.floor(bounds.width / 4));
+        const gap = 2;
+        const barWidth = bars ? Math.max(1, (bounds.width - gap * (bars - 1)) / bars) : 0;
+        const gradient = context.createLinearGradient(0, bounds.height, 0, 0);
+        gradient.addColorStop(0, "#18c77a");
+        gradient.addColorStop(1, "#8df5cb");
+        context.fillStyle = gradient;
+
+        for (let index = 0; index < bars; index += 1) {
+          const frequencyIndex = Math.floor(((index + 1) / bars) ** 2 * (frequencyData.length - 1));
+          const height = Math.max(2, (frequencyData[frequencyIndex] / 255) * bounds.height);
+          context.fillRect(index * (barWidth + gap), bounds.height - height, barWidth, height);
+        }
+      });
       animationFrame = window.requestAnimationFrame(draw);
     };
 
     animationFrame = window.requestAnimationFrame(draw);
     return () => window.cancelAnimationFrame(animationFrame);
-  }, [analyserNode, isPlaying]);
+  }, [analyserNode, isPlaying, isNowPlayingOpen]);
 
   const formatTime = (seconds) => {
     if (!seconds || isNaN(seconds)) return "0:00";
@@ -204,7 +211,7 @@ const PlayerBar = ({
       ? `${activeAudioQuality.bitrate}kbps${activeAudioQuality.bitrate >= 320 ? " HQ" : ""}`
       : activeAudioQuality?.format || "Quality unknown";
   const sourceLabel = currentSong?.source
-    || (currentSong?.local ? "Local" : currentSong?.id?.startsWith("jam-") ? "Jamendo" : "JioSaavn");
+    || (currentSong?.local ? "Local" : currentSong?.id?.startsWith("jam-") ? "Jamendo" : "Open Music");
   const sourcePillLabel = `${qualityLabel}${currentSong?.royaltyFree ? " CC" : sourceLabel ? ` ${sourceLabel}` : ""}`;
 
   const handleDownload = async () => {
@@ -233,7 +240,12 @@ const PlayerBar = ({
   };
 
   const openNowPlayingSheet = () => {
-    if (window.matchMedia("(max-width: 768px)").matches) setIsNowPlayingOpen(true);
+    if (window.matchMedia("(max-width: 900px)").matches) setIsNowPlayingOpen(true);
+  };
+
+  const openEqualizerTab = () => {
+    setIsNowPlayingOpen(true);
+    setIsEqOpen(true);
   };
 
   return (
@@ -480,7 +492,7 @@ const PlayerBar = ({
           </div>
         </div>
         {downloadError && <span className="download-error" role="status">{downloadError}</span>}
-        {isNowPlayingOpen && currentSong && (
+        {isNowPlayingOpen && (currentSong || isEqOpen) && (
           <div
             className="now-playing-overlay"
             role="presentation"
@@ -501,35 +513,201 @@ const PlayerBar = ({
               >
                 ×
               </button>
-              <p className="sheet-eyebrow">Now Playing</p>
-              <img src={currentSong.image} alt="" className="sheet-album-art" />
-              <div className="sheet-track-heading">
-                <div>
-                  <h2>{currentSong.title}</h2>
-                  <p>{currentSong.artist}</p>
-                </div>
-                <span className="quality-source-pill">{sourcePillLabel}</span>
-              </div>
-              <div className="sheet-progress">
-                <div className="progress-bar" onClick={handleProgressClick}>
-                  <div className="progress-fill" style={{ width: `${progress * 100}%` }} />
-                </div>
-                <div className="sheet-time-row">
-                  <span>{formatTime(progress * currentSong.duration)}</span>
-                  <span>{formatTime(currentSong.duration)}</span>
-                </div>
-              </div>
-              <div className="sheet-controls">
-                <button type="button" className="control-btn" onClick={playPrevious} aria-label="Previous track"><SkipPrevIcon /></button>
-                <button type="button" className="play-pause-btn" onClick={togglePlayPause} aria-label={isPlaying ? "Pause" : "Play"}>
-                  {isPlaying ? <PauseIcon /> : <PlayIcon />}
+              {currentSong ? (
+                <>
+                  <img src={currentSong.image} alt="" className="sheet-backdrop-art" aria-hidden="true" />
+                  <p className="sheet-eyebrow">Now Playing</p>
+                  <img src={currentSong.image} alt="" className="sheet-album-art" />
+                  {isPlaying && (
+                    <canvas
+                      ref={sheetVisualizerRef}
+                      className="sheet-visualizer"
+                      aria-label="Live audio visualizer"
+                    />
+                  )}
+                  <div className="sheet-track-heading">
+                    <div>
+                      <h2>{currentSong.title}</h2>
+                      <p>{currentSong.artist}</p>
+                    </div>
+                    <span className="quality-source-pill">{sourcePillLabel}</span>
+                    <button
+                      type="button"
+                      className={`sheet-favorite ${isFavorite ? "active" : ""}`}
+                      onClick={() => toggleFavorite(currentSong)}
+                      aria-label={isFavorite ? "Remove from liked songs" : "Add to liked songs"}
+                    >
+                      <HeartIcon size={20} filled={isFavorite} />
+                    </button>
+                  </div>
+                  <div className="sheet-progress">
+                    <div className="progress-bar" onClick={handleProgressClick}>
+                      <div className="progress-fill" style={{ width: `${progress * 100}%` }} />
+                    </div>
+                    <div className="sheet-time-row">
+                      <span>{formatTime(progress * currentSong.duration)}</span>
+                      <span>{formatTime(currentSong.duration)}</span>
+                    </div>
+                  </div>
+                  <div className="sheet-controls">
+                    <button type="button" className="control-btn" onClick={playPrevious} aria-label="Previous track"><SkipPrevIcon /></button>
+                    <button type="button" className="play-pause-btn" onClick={togglePlayPause} aria-label={isPlaying ? "Pause" : "Play"}>
+                      {isPlaying ? <PauseIcon /> : <PlayIcon />}
+                    </button>
+                    <button type="button" className="control-btn" onClick={playNext} aria-label="Next track"><SkipNextIcon /></button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <p className="sheet-eyebrow">Studio Equalizer</p>
+                  <div className="sheet-no-track">
+                    <h2>Make it sound like yours</h2>
+                    <p>Choose a five-band preset or tune each frequency.</p>
+                  </div>
+                </>
+              )}
+              <div className="sheet-utilities">
+                <label className="sheet-select">
+                  Sleep timer
+                  <select
+                    value={sleepTimer}
+                    onChange={(event) => setSleepTimer(event.target.value)}
+                    aria-label="Sleep timer"
+                  >
+                    <option value="off">Off</option>
+                    <option value="15">15 minutes</option>
+                    <option value="30">30 minutes</option>
+                    <option value="45">45 minutes</option>
+                    <option value="60">60 minutes</option>
+                  </select>
+                </label>
+                <label className="sheet-select">
+                  Playback speed
+                  <select
+                    value={playbackRate}
+                    onChange={(event) => setPlaybackRate(Number(event.target.value))}
+                    aria-label="Playback speed"
+                  >
+                    <option value="0.85">0.85x</option>
+                    <option value="1">1.0x</option>
+                    <option value="1.15">1.15x</option>
+                    <option value="1.25">1.25x</option>
+                  </select>
+                </label>
+                <button
+                  type="button"
+                  className="sheet-eq-toggle"
+                  onClick={() => setIsEqOpen((open) => !open)}
+                  aria-expanded={isEqOpen}
+                >
+                  {isEqOpen ? "Hide EQ" : "5-band EQ"}
                 </button>
-                <button type="button" className="control-btn" onClick={playNext} aria-label="Next track"><SkipNextIcon /></button>
               </div>
+              {isEqOpen && (
+                <div className="sheet-eq-panel">
+                  <label className="eq-preset-label">
+                    Bass &amp; studio presets
+                    <select value={eqPreset} onChange={(event) => setEqPreset(event.target.value)}>
+                      {eqPreset === "Custom" && <option value="Custom">Custom</option>}
+                      {eqPresets.map((preset) => <option key={preset} value={preset}>{preset}</option>)}
+                    </select>
+                  </label>
+                  <div className="sheet-eq-bands">
+                    {eqLabels.map((label, index) => (
+                      <div className="eq-slider" key={label}>
+                        <label htmlFor={`sheet-eq-band-${index}`}>
+                          <span>{label}</span>
+                          <span>{Number(eqGains[index] || 0)} dB</span>
+                        </label>
+                        <input
+                          id={`sheet-eq-band-${index}`}
+                          type="range"
+                          min="-12"
+                          max="12"
+                          step="1"
+                          value={eqGains[index] || 0}
+                          onChange={(event) => setEqBand(index, event.target.value)}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {currentSong && (
+                <div className="sheet-queue">
+                  <h3>Up next</h3>
+                  {queue.filter((song) => song.id !== currentSong.id).slice(0, 5).map((song) => (
+                    <button
+                      type="button"
+                      className="queue-track-row"
+                      key={song.id}
+                      onClick={() => playSong(song, queue)}
+                    >
+                      <img src={song.image} alt="" loading="lazy" />
+                      <span><strong>{song.title}</strong><small>{song.artist}</small></span>
+                    </button>
+                  ))}
+                  {queue.filter((song) => song.id !== currentSong.id).length === 0 && (
+                    <p className="queue-empty">Add a track to hear what plays next.</p>
+                  )}
+                </div>
+              )}
             </section>
           </div>
         )}
       </div>
+      <div className="mobile-mini-player">
+        <button
+          type="button"
+          className="mini-player-open"
+          onClick={currentSong ? openNowPlayingSheet : () => onNavigate("home")}
+          aria-label={currentSong ? "Open now playing" : "Go to Home"}
+        >
+          {currentSong?.image ? (
+            <img src={currentSong.image} alt="" />
+          ) : (
+            <span className="mini-player-placeholder" aria-hidden="true">♫</span>
+          )}
+          <span>
+            <strong>{currentSong?.title || "Your soundtrack starts here"}</strong>
+            <small>{currentSong?.artist || "Explore open music"}</small>
+          </span>
+        </button>
+        <button
+          type="button"
+          className="mini-player-play"
+          onClick={currentSong ? togglePlayPause : () => onNavigate("home")}
+          disabled={!currentSong}
+          aria-label={isPlaying ? "Pause" : "Play"}
+        >
+          {isPlaying ? <PauseIcon size={19} /> : <PlayIcon size={19} />}
+        </button>
+      </div>
+      <nav className="mobile-tab-bar" aria-label="Mobile navigation">
+        {[
+          { id: "home", label: "Home", icon: "⌂" },
+          { id: "search", label: "Search", icon: "⌕" },
+          { id: "liked", label: "Library", icon: "♡" },
+          { id: "eq", label: "EQ", icon: "≋" },
+        ].map((tab) => (
+          <button
+            type="button"
+            className={`mobile-tab-item ${
+              activeNav === tab.id
+              || (tab.id === "liked" && ["liked", "history"].includes(activeNav))
+              || (tab.id === "eq" && isNowPlayingOpen && isEqOpen)
+                ? "active"
+                : ""
+            }`}
+            key={tab.id}
+            onClick={() => tab.id === "eq" ? openEqualizerTab() : onNavigate(tab.id)}
+            aria-label={tab.label}
+          >
+            <span className="mobile-tab-icon" aria-hidden="true">{tab.icon}</span>
+            <span>{tab.label}</span>
+          </button>
+        ))}
+      </nav>
     </div>
   );
 };

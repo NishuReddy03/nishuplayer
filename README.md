@@ -6,13 +6,16 @@ A modern, feature-rich music player web application built with **React** and **W
 
 - 🎵 **High-Quality Audio Streaming** - Stream music with multiple quality options
 - 🔍 **Real-time Search** - Search and play music across open-music providers
-- 🎚️ **Equalizer** - Adjust Bass and Treble in real-time
+- 🆕 **Multi-Shelf Discovery** - Featured releases, latest songs, top charts, trending, mixes, and artists
+- 🎚️ **Equalizer** - Five-band EQ, presets, and live audio visualization
 - 🔀 **Shuffle Mode** - Randomize playback order
 - 🔁 **Repeat Mode** - Loop current song or queue
 - ❤️ **Favorites** - Save your favorite songs with persistent storage
 - 🌙 **Dark/Light Theme** - Toggle between themes with preference saving
 - 📱 **Responsive Design** - Works seamlessly on desktop, tablet, and mobile
+- 📲 **Mobile Player** - Bottom navigation, mini-player, and full-screen now-playing controls
 - 🚀 **PWA Support** - Install as a web app
+- 📦 **Capacitor** - Sync the production web app with `npm run app:sync`
 
 ## 🔧 All Issues Fixed
 
@@ -56,6 +59,11 @@ npm run build
 ### Preview Production Build
 ```bash
 npm run preview
+```
+
+### Sync Capacitor Web Assets
+```bash
+npm run app:sync
 ```
 
 ## 📂 Project Structure
@@ -162,9 +170,6 @@ nishuplayer/
 - [ ] Playlist sharing
 - [ ] Song recommendations
 - [ ] Lyrics display
-- [ ] Audio visualizer
-- [ ] Mini player
-- [ ] History tracking
 - [ ] Social sharing
 
 ## 👨‍💻 Developer Notes

@@ -1,7 +1,8 @@
 const JAMENDO_BASE = "https://api.jamendo.com/v3.0";
-const JAMENDO_CLIENT_ID = "56d30c95";
+const JAMENDO_CLIENT_ID = import.meta.env.VITE_JAMENDO_CLIENT_ID || "56d30c95";
 const AUDIUS_DISCOVERY_URL = "https://api.audius.co";
 const AUDIUS_APP_NAME = "NishuPlayer";
+const AUDIUS_CONTENT_HOST = "https://v.monophonic.digital";
 const ARCHIVE_BASE = "https://archive.org";
 const PLACEHOLDER_IMAGE = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1 1'%3E%3C/svg%3E";
 
@@ -13,9 +14,9 @@ const languageQueries = {
 };
 
 const styleTags = [
-  "ambient", "calm", "chill", "classical", "dance", "focus", "happy",
-  "hip-hop", "instrumental", "jazz", "meditation", "pop", "relaxing",
-  "rock", "sad", "sleep", "workout",
+  "ambient", "bass", "calm", "chill", "classical", "dance", "electronic",
+  "focus", "happy", "hip-hop", "instrumental", "jazz", "lo-fi", "meditation",
+  "pop", "relaxing", "rock", "sad", "sleep", "workout",
 ];
 
 const fetchJson = async (url, timeout = 10000) => {
@@ -39,6 +40,7 @@ const mapJamendoTrack = (track) => ({
   album: track.album_name || "Single",
   tags: track.musicinfo?.tags?.genres || [],
   duration: Number.parseInt(track.duration, 10) || 0,
+  releaseDate: track.releasedate || track.date || "",
   image: track.album_image || track.image || PLACEHOLDER_IMAGE,
   url: track.audio || "",
   audioQuality: { bitrate: 320, format: "MP3", lossless: false },
@@ -47,6 +49,16 @@ const mapJamendoTrack = (track) => ({
   royaltyFree: /^https?:\/\/creativecommons\.org\/(?:licenses|publicdomain)\//i.test(track.license_ccurl || ""),
   language: track.lang || "global",
 });
+
+const normalizeAudiusArtwork = (artwork) => {
+  if (!artwork) return PLACEHOLDER_IMAGE;
+  try {
+    const url = new URL(artwork);
+    return url.pathname.startsWith("/content/") ? `${AUDIUS_CONTENT_HOST}${url.pathname}` : artwork;
+  } catch {
+    return PLACEHOLDER_IMAGE;
+  }
+};
 
 const getJamendoTracks = async ({
   search = "",
@@ -109,6 +121,7 @@ const getAudiusHost = () => {
 
 const mapAudiusTrack = (track, host) => {
   const trackId = track.id || track.track_id;
+  const artwork = track.artwork?.["480x480"] || track.artwork?.["1000x1000"];
   const params = new URLSearchParams({
     app_name: AUDIUS_APP_NAME,
     quality: "high",
@@ -121,7 +134,8 @@ const mapAudiusTrack = (track, host) => {
     album: track.album_backlink?.playlist_name || "Single",
     tags: [track.genre, track.mood, track.tags].filter(Boolean).flat(),
     duration: Number.parseInt(track.duration, 10) || 0,
-    image: track.artwork?.["480x480"] || track.artwork?.["1000x1000"] || PLACEHOLDER_IMAGE,
+    releaseDate: track.release_date || track.created_at || track.updated_at || "",
+    image: normalizeAudiusArtwork(artwork),
     url: trackId ? `${host}/v1/tracks/${encodeURIComponent(trackId)}/stream?${params}` : "",
     audioQuality: { bitrate: 320, format: "MP3", lossless: false },
     source: "Audius",
@@ -173,6 +187,7 @@ const mapArchiveItem = (item, metadata, mp3) => {
     album: metadata.album || "Internet Archive",
     tags: Array.isArray(metadataTags) ? metadataTags : [metadataTags],
     duration: Number.parseInt(mp3.length, 10) || 0,
+    releaseDate: item.publicdate || metadata.date || "",
     image: `${ARCHIVE_BASE}/services/img/${encodeURIComponent(item.identifier)}`,
     url: `${ARCHIVE_BASE}/download/${encodeURIComponent(item.identifier)}/${encodeURIComponent(mp3.name)}`,
     audioQuality: { bitrate: 0, format: "MP3", lossless: false },
@@ -186,7 +201,7 @@ const mapArchiveItem = (item, metadata, mp3) => {
 const getArchiveTracks = async ({ query, limit = 8, page = 0, newest = false } = {}) => {
   const params = new URLSearchParams();
   params.set("q", query || "mediatype:(audio) AND format:(MP3)");
-  ["identifier", "title", "creator"].forEach((field) => params.append("fl[]", field));
+  ["identifier", "title", "creator", "publicdate"].forEach((field) => params.append("fl[]", field));
   params.set("rows", String(Math.min(limit * 2, 20)));
   params.set("page", String(page + 1));
   params.set("output", "json");
@@ -219,7 +234,7 @@ const relevanceScore = (song, language) => {
   ), 0);
 };
 
-const combineSongs = (collections, limit, language = "") => {
+const combineSongs = (collections, limit, language = "", newest = false) => {
   const songsByName = new Map();
   collections.flat().forEach((song, index) => {
     if (!song.url) return;
@@ -230,7 +245,14 @@ const combineSongs = (collections, limit, language = "") => {
     if (!current || candidate.score > current.score) songsByName.set(key, candidate);
   });
   return [...songsByName.values()]
-    .sort((left, right) => right.score - left.score || left.index - right.index)
+    .sort((left, right) => {
+      if (newest) {
+        const leftDate = Date.parse(left.song.releaseDate || "") || 0;
+        const rightDate = Date.parse(right.song.releaseDate || "") || 0;
+        if (leftDate !== rightDate) return rightDate - leftDate;
+      }
+      return right.score - left.score || left.index - right.index;
+    })
     .slice(0, limit)
     .map(({ song }) => song);
 };
@@ -241,6 +263,10 @@ const archiveLanguageQuery = (language) => (
 
 const getLanguageTracks = async (language, { newest = false, limit = 20, page = 0 } = {}) => {
   const languageKey = language.toLowerCase();
+  if (languageKey === "all") {
+    return getProviderTracks({ limit, page, newest });
+  }
+
   const order = newest ? "releasedate_desc" : "popularity_week";
   const audiusSortMethod = newest ? "recent" : "";
   const requests = languageKey === "english"
@@ -278,7 +304,7 @@ const getLanguageTracks = async (language, { newest = false, limit = 20, page = 
       ];
     })();
 
-  return combineSongs(await Promise.all(requests), limit, languageKey);
+  return combineSongs(await Promise.all(requests), limit, languageKey, newest);
 };
 
 const getProviderTracks = async ({ query = "", limit = 20, page = 0, newest = false }) => {
@@ -291,14 +317,24 @@ const getProviderTracks = async ({ query = "", limit = 20, page = 0, newest = fa
       page,
     }),
     getAudiusTracks({
-      endpoint: query ? "/v1/tracks/search" : "/v1/tracks/trending",
-      query,
+      endpoint: query || newest ? "/v1/tracks/search" : "/v1/tracks/trending",
+      query: query || (newest ? "music" : ""),
+      sortMethod: newest ? "recent" : "",
       limit,
       page,
     }),
-    getArchiveTracks({ query: query ? `${query} AND mediatype:(audio) AND format:(MP3)` : "", limit: 8, page, newest }),
+    newest && !query
+      ? Promise.resolve([])
+      : getArchiveTracks({
+        query: query
+          ? `${query} AND mediatype:(audio) AND format:(MP3)`
+          : "subject:music AND mediatype:(audio) AND format:(MP3)",
+        limit: 8,
+        page,
+        newest,
+      }),
   ]);
-  return combineSongs([jamendo, audius, archive], limit);
+  return combineSongs([jamendo, audius, archive], limit, "", newest);
 };
 
 export const getFreeMusic = (limit = 30) => getProviderTracks({

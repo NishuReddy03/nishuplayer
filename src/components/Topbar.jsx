@@ -1,5 +1,3 @@
-import React from "react";
-
 // Moon Icon
 const MoonIcon = ({ size = 24 }) => (
   <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -30,65 +28,62 @@ const SearchIcon = ({ size = 24 }) => (
   </svg>
 );
 
-// User Icon
-const UserIcon = ({ size = 24 }) => (
-  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-    <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
-    <circle cx="12" cy="7" r="4" />
-  </svg>
-);
+const FILTERS = ["All", "English", "Hindi", "Telugu", "Tamil", "Punjabi", "Electronic", "Hip-Hop"];
 
-// Menu Icon
-const MenuIcon = ({ size = 24 }) => (
-  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-    <line x1="3" y1="12" x2="21" y2="12" />
-    <line x1="3" y1="6" x2="21" y2="6" />
-    <line x1="3" y1="18" x2="21" y2="18" />
-  </svg>
-);
-
-const Topbar = ({ theme, toggleTheme, searchQuery, setSearchQuery, isMobileMenuOpen, setIsMobileMenuOpen }) => {
+const Topbar = ({
+  theme,
+  toggleTheme,
+  searchQuery,
+  setSearchQuery,
+  activeFilter,
+  onFilterChange,
+}) => {
   return (
     <div className="topbar">
-      <div className="topbar-left">
-        <button
-          className="mobile-menu-btn"
-          onClick={() => setIsMobileMenuOpen(!isMobileMenuOpen)}
-          title="Toggle menu"
-        >
-          <MenuIcon size={20} />
-        </button>
-
+      <div className="topbar-main">
         <div className="search-container">
-          <SearchIcon className="search-icon" size={20} />
+          <SearchIcon size={19} />
           <input
-            type="text"
-            placeholder="What do you want to listen to?"
+            type="search"
+            placeholder="Search songs, artists, moods..."
             className="search-input"
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && e.target.blur()}
+            onChange={(event) => setSearchQuery(event.target.value)}
+            aria-label="Search songs and artists"
           />
           {searchQuery && (
-            <button className="clear-search" onClick={() => setSearchQuery("")} style={{ background: "none", border: "none", color: "var(--color-text-muted)", cursor: "pointer", padding: "0 8px", fontSize: "18px" }}>
+            <button
+              type="button"
+              className="clear-search"
+              onClick={() => setSearchQuery("")}
+              aria-label="Clear search"
+            >
               &times;
             </button>
           )}
         </div>
-      </div>
-
-      <div className="topbar-actions">
         <button
+          type="button"
           className="theme-toggle"
           onClick={toggleTheme}
           title={theme === "light" ? "Switch to dark mode" : "Switch to light mode"}
+          aria-label={theme === "light" ? "Switch to dark mode" : "Switch to light mode"}
         >
           {theme === "light" ? <MoonIcon size={20} /> : <SunIcon size={20} />}
         </button>
-
-        <button className="user-profile" title="User profile">
-          <UserIcon size={20} />
-        </button>
+      </div>
+      <div className="filter-chip-row" aria-label="Browse by language or mood">
+        {FILTERS.map((filter) => (
+          <button
+            key={filter}
+            type="button"
+            className={`filter-chip ${activeFilter === filter ? "active" : ""}`}
+            onClick={() => onFilterChange(filter)}
+            aria-pressed={activeFilter === filter}
+          >
+            {filter}
+          </button>
+        ))}
       </div>
     </div>
   );

@@ -52,7 +52,7 @@ export const musicStore = createStore((setState, getState) => {
     isNewReleasesLoading: false,
     languageRefreshKey: 0,
     freeMusicSongs: [],
-    activeLanguage: "hindi",
+    activeLanguage: "all",
     searchPage: 0,
     playlists: [],
 

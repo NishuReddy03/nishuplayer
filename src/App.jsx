@@ -5,7 +5,6 @@ import SearchArea from "./components/SearchArea.jsx";
 import PlayerBar from "./components/PlayerBar.jsx";
 import { useMusicStoreWithActions } from "./store";
 import { useAudio } from "./hooks/useAudio.js";
-import { useAudioProgress } from "./hooks/useAudioProgress.js";
 
 const App = () => {
   // Theme state
@@ -21,14 +20,12 @@ const App = () => {
     return section || "home";
   });
 
-  // Mobile menu state
-  const [isMobileMenuOpen, setIsMobileMenuOpen] = React.useState(false);
-
   // Mobile audio message state
   const [showMobileAudioMessage, setShowMobileAudioMessage] = React.useState(false);
 
   // Search state
   const [searchQuery, setSearchQuery] = React.useState("");
+  const [activeFilter, setActiveFilter] = React.useState("All");
 
   // Handle PWA installation prompt
   const [deferredPrompt, setDeferredPrompt] = React.useState(null);
@@ -39,6 +36,8 @@ const App = () => {
     setSearchQuery(newQuery);
     if (newQuery.trim() && activeNav !== "search") {
       setActiveNav("search");
+    } else if (!newQuery.trim() && activeNav === "search") {
+      setActiveNav("home");
     }
   };
 
@@ -135,12 +134,37 @@ const App = () => {
     setShowInstallPrompt(false);
   };
 
+  const handleFilterChange = (filter) => {
+    setActiveFilter(filter);
+    const language = {
+      All: "all",
+      English: "english",
+      Hindi: "hindi",
+      Telugu: "telugu",
+      Tamil: "tamil",
+      Punjabi: "punjabi",
+    }[filter];
+
+    if (language) {
+      setSearchQuery("");
+      setActiveNav("home");
+      setLanguage(language, "home");
+      return;
+    }
+
+    setSearchQuery(filter === "Hip-Hop" ? "hip-hop" : "electronic");
+    setActiveNav("search");
+  };
+
   // Fetch collection when activeNav changes
   React.useEffect(() => {
-    if (activeNav === "home" || activeNav === "trending") {
+    if (activeNav === "home") {
       fetchTrending(activeLanguage);
+      fetchNewReleases(activeLanguage);
     } else if (activeNav === "new-releases") {
       fetchNewReleases(activeLanguage);
+    } else if (activeNav === "trending" || activeNav === "top-charts") {
+      fetchTrending(activeLanguage);
     } else if (activeNav === "free-music") {
       fetchFreeMusic();
     }
@@ -244,68 +268,103 @@ const App = () => {
     setTheme((prevTheme) => (prevTheme === "light" ? "dark" : "light"));
   };
 
+  const handleSearchSelection = (query) => {
+    setSearchQuery(query);
+    setActiveNav("search");
+  };
+
+  const renderHomeFeed = () => {
+    const featuredSong = newReleases[0] || (isNewReleasesLoading ? null : trendingSongs[0]);
+    const artistSongs = [...newReleases, ...trendingSongs];
+
+    return (
+      <div className="home-feed">
+        <section className="shelf-section spotlight-shelf" aria-label="Featured spotlight">
+          <FeaturedSpotlight
+            song={featuredSong}
+            loading={isNewReleasesLoading && !newReleases.length}
+            onPlay={(song) => playSong(song, newReleases)}
+          />
+        </section>
+        <TrackCarousel
+          title="New Releases"
+          subtitle="The latest tracks, fresh from the studios"
+          songs={newReleases}
+          loading={isNewReleasesLoading}
+          onPlay={(song) => playSong(song, newReleases)}
+          sectionId="new-releases-shelf"
+        />
+        <TopCharts
+          songs={trendingSongs}
+          loading={isTrendingLoading}
+          onPlay={(song) => playSong(song, trendingSongs)}
+          onViewAll={() => setActiveNav("top-charts")}
+        />
+        <TrackCarousel
+          title="Trending Now"
+          subtitle="Moving across the open-music community"
+          songs={trendingSongs}
+          loading={isTrendingLoading}
+          onPlay={(song) => playSong(song, trendingSongs)}
+          sectionId="trending-shelf"
+        />
+        <MoodMixes onSelect={handleSearchSelection} />
+        <TopArtists songs={artistSongs} onSelect={handleSearchSelection} />
+      </div>
+    );
+  };
+
   const renderMainContent = () => {
     switch (activeNav) {
       case "home":
-      case "trending":
-      default:
+        return renderHomeFeed();
+      case "top-charts":
         return (
-          <div className="main-area-content">
-            <CollectionHeader
-              title="Trending Now"
-              activeLanguage={activeLanguage}
-              onLanguageChange={(language) => setLanguage(language, activeNav)}
-            />
-            {isTrendingLoading ? (
-              <div className="loading-spinner" role="status">Loading {activeLanguage} tracks...</div>
-            ) : trendingSongs.length === 0 ? (
-              <div className="empty-message">
-                <p>No tracks were found from the open-music providers.</p>
-                <button 
-                  className="mobile-audio-btn" 
-                  onClick={() => setActiveNav("free-music")}
-                >Try Open Platform Music</button>
-              </div>
-            ) : (
-              <SongListView
-              title=""
+          <div className="page-content">
+            <TopCharts
               songs={trendingSongs}
-              onPlay={(s) => playSong(s, trendingSongs)}
+              loading={isTrendingLoading}
+              onPlay={(song) => playSong(song, trendingSongs)}
             />
-          )}
-        </div>
+          </div>
         );
       case "new-releases":
         return (
-          <div className="main-area-content">
-            <CollectionHeader
-              title="New Releases"
-              activeLanguage={activeLanguage}
-              onLanguageChange={(language) => setLanguage(language, activeNav)}
+          <div className="page-content">
+            <div className="page-heading">
+              <p className="eyebrow">FRESHLY RELEASED</p>
+              <h1 className="section-title">New Releases</h1>
+            </div>
+            <TrackCarousel
+              title="Latest Songs"
+              subtitle="New sounds, updated for your selection"
+              songs={newReleases}
+              loading={isNewReleasesLoading}
+              onPlay={(song) => playSong(song, newReleases)}
+              sectionId="latest-releases"
             />
-            {isNewReleasesLoading ? (
-              <div className="loading-spinner" role="status">Loading {activeLanguage} releases...</div>
-            ) : newReleases.length === 0 ? (
-              <div className="empty-message">
-                <p>New Releases are currently unavailable.</p>
-                <button 
-                  className="mobile-audio-btn" 
-                  onClick={() => setActiveNav("free-music")}
-                >Explore Free Music</button>
-              </div>
-            ) : (
-              <SongListView
-                title=""
-                songs={newReleases}
-                onPlay={(s) => playSong(s, newReleases)}
-              />
-            )}
+          </div>
+        );
+      case "trending":
+        return (
+          <div className="page-content">
+            <TrackCarousel
+              title="Trending Now"
+              subtitle="Popular this week"
+              songs={trendingSongs}
+              loading={isTrendingLoading}
+              onPlay={(song) => playSong(song, trendingSongs)}
+              sectionId="trending-page"
+            />
           </div>
         );
       case "free-music":
         return (
-          <div className="main-area-content">
-            <h1 className="section-title">Open Platform Music</h1>
+          <div className="page-content">
+            <div className="page-heading">
+              <p className="eyebrow">INDEPENDENT & OPEN AUDIO</p>
+              <h1 className="section-title">Free Catalog</h1>
+            </div>
             <SongListView
               title="Open-Music Picks"
               songs={freeMusicSongs}
@@ -314,22 +373,22 @@ const App = () => {
           </div>
         );
       case "liked":
+      case "library":
         return <SongListView title="Liked Songs" songs={favoriteSongs} onPlay={(s) => playSong(s, favoriteSongs)} />;
       case "history":
-        return <SongListView title="Recently Played" songs={history} onPlay={(s) => playSong(s, history)} />;
+        return <SongListView title="History" songs={history} onPlay={(s) => playSong(s, history)} />;
       case "search":
         return <SearchArea searchQuery={searchQuery} onPlaySong={playSong} />;
+      default:
+        return renderHomeFeed();
     }
   };
 
   return (
     <div className="app-container">
-      <div className={`sidebar-area ${isMobileMenuOpen ? 'mobile-open' : ''}`}>
-        <Sidebar activeNav={activeNav} setActiveNav={setActiveNav} onNavClick={() => setIsMobileMenuOpen(false)} />
+      <div className="sidebar-area">
+        <Sidebar activeNav={activeNav} setActiveNav={setActiveNav} />
       </div>
-
-      {/* Mobile overlay */}
-      {isMobileMenuOpen && <div className="mobile-overlay" onClick={() => setIsMobileMenuOpen(false)}></div>}
 
       <div className="topbar-area">
         <Topbar
@@ -337,14 +396,14 @@ const App = () => {
           toggleTheme={toggleTheme}
           searchQuery={searchQuery}
           setSearchQuery={handleSearchChange}
-          isMobileMenuOpen={isMobileMenuOpen}
-          setIsMobileMenuOpen={setIsMobileMenuOpen}
+          activeFilter={activeFilter}
+          onFilterChange={handleFilterChange}
         />
       </div>
 
-      <div className="main-area">
+      <main className="main-area">
         {renderMainContent()}
-      </div>
+      </main>
 
       {/* Mobile Audio Blocked Message */}
       {isMobile && showMobileAudioMessage && (
@@ -410,6 +469,8 @@ const App = () => {
 
       <div className="player-area">
         <PlayerBar
+          activeNav={activeNav}
+          onNavigate={setActiveNav}
           analyserNode={analyserNode}
           eqPreset={eqPreset}
           eqPresets={eqPresets}
@@ -423,31 +484,165 @@ const App = () => {
   );
 };
 
-// Header component for Collections with Language Selector
-const CollectionHeader = ({ title, activeLanguage, onLanguageChange }) => {
-  const languages = [
-    { id: "hindi", label: "Hindi" },
-    { id: "english", label: "English" },
-    { id: "telugu", label: "Telugu" },
-    { id: "punjabi", label: "Punjabi" },
-    { id: "tamil", label: "Tamil" },
-  ];
+const FeaturedSpotlight = ({ song, loading, onPlay }) => {
+  if (loading) {
+    return <div className="spotlight-card spotlight-loading" role="status">Finding your newest tracks...</div>;
+  }
+  if (!song) {
+    return <div className="spotlight-card spotlight-loading">Fresh music is on the way</div>;
+  }
 
   return (
-    <div className="collection-header">
-      <h1 className="section-title">{title}</h1>
-      <div className="language-pills">
-        {languages.map((lang) => (
+    <article className="spotlight-card">
+      <img className="spotlight-backdrop" src={song.image} alt="" aria-hidden="true" />
+      <div className="spotlight-shade" />
+      <div className="spotlight-content">
+        <div className="spotlight-badges">
+          <span className="spotlight-badge new-badge">NEW RELEASE</span>
+          <span className="spotlight-badge quality-badge">
+            {song.audioQuality?.lossless
+              ? "LOSSLESS"
+              : song.audioQuality?.bitrate >= 320 ? "320kbps HQ" : "OPEN AUDIO"}
+          </span>
+        </div>
+        <p className="eyebrow">FEATURED SPOTLIGHT</p>
+        <h1>{song.title}</h1>
+        <p className="spotlight-artist">{song.artist}</p>
+        <button type="button" className="spotlight-play" onClick={() => onPlay(song)}>
+          <span aria-hidden="true">▶</span>
+          Play latest
+        </button>
+      </div>
+      <img className="spotlight-cover" src={song.image} alt="" />
+    </article>
+  );
+};
+
+const TrackCarousel = ({ title, subtitle, songs, loading, onPlay, sectionId }) => (
+  <section className="shelf-section" id={sectionId}>
+    <div className="shelf-heading">
+      <div>
+        <h2>{title}</h2>
+        {subtitle && <p>{subtitle}</p>}
+      </div>
+    </div>
+    {loading ? (
+      <div className="shelf-status" role="status">Loading {title.toLowerCase()}...</div>
+    ) : songs.length ? (
+      <div className="track-carousel" aria-label={title}>
+        {songs.map((song) => (
           <button
-            key={lang.id}
-            className={`pill ${activeLanguage === lang.id ? "active" : ""}`}
-            onClick={() => onLanguageChange(lang.id)}
+            type="button"
+            className="track-tile"
+            key={song.id}
+            onClick={() => onPlay(song)}
           >
-            {lang.label}
+            <span className="track-tile-art">
+              <img src={song.image} alt="" loading="lazy" />
+              <span className="track-tile-play" aria-hidden="true">▶</span>
+            </span>
+            <span className="track-tile-title">{song.title}</span>
+            <span className="track-tile-artist">{song.artist}</span>
           </button>
         ))}
       </div>
+    ) : (
+      <div className="shelf-status">No tracks are available right now.</div>
+    )}
+  </section>
+);
+
+const TopCharts = ({ songs, loading, onPlay, onViewAll }) => (
+  <section className="shelf-section charts-section">
+    <div className="shelf-heading">
+      <div>
+        <h2>Top Charts</h2>
+        <p>Top 10 listeners are playing right now</p>
+      </div>
+      {onViewAll && (
+        <button type="button" className="text-link" onClick={onViewAll}>See all</button>
+      )}
     </div>
+    {loading ? (
+      <div className="shelf-status" role="status">Loading top charts...</div>
+    ) : songs.length ? (
+      <div className="charts-grid">
+        {songs.slice(0, 10).map((song, index) => (
+          <button type="button" className="top-chart-row" key={song.id} onClick={() => onPlay(song)}>
+            <span className="chart-rank">{String(index + 1).padStart(2, "0")}</span>
+            <img src={song.image} alt="" loading="lazy" />
+            <span className="chart-track">
+              <strong>{song.title}</strong>
+              <small>{song.artist}</small>
+            </span>
+            <span className="chart-play" aria-hidden="true">▶</span>
+          </button>
+        ))}
+      </div>
+    ) : (
+      <div className="shelf-status">Charts are updating. Check back soon.</div>
+    )}
+  </section>
+);
+
+const MOOD_MIXES = [
+  { title: "Extreme Bass Boost", query: "electronic bass dance", style: "bass-mix" },
+  { title: "Chill & Lo-Fi", query: "chill lo-fi", style: "chill-mix" },
+  { title: "Workout Energy", query: "workout dance", style: "workout-mix" },
+  { title: "Instrumental Focus", query: "instrumental focus", style: "focus-mix" },
+];
+
+const MoodMixes = ({ onSelect }) => (
+  <section className="shelf-section">
+    <div className="shelf-heading">
+      <div>
+        <h2>Mood &amp; Genre Mixes</h2>
+        <p>Pick a vibe and let the next track find you</p>
+      </div>
+    </div>
+    <div className="mood-mix-grid">
+      {MOOD_MIXES.map((mix) => (
+        <button
+          type="button"
+          className={`mood-mix-card ${mix.style}`}
+          key={mix.title}
+          onClick={() => onSelect(mix.query)}
+        >
+          <span className="mix-kicker">CURATED FOR YOU</span>
+          <strong>{mix.title}</strong>
+          <span className="mix-play" aria-hidden="true">▶</span>
+        </button>
+      ))}
+    </div>
+  </section>
+);
+
+const TopArtists = ({ songs, onSelect }) => {
+  const artists = [...new Map(songs
+    .filter((song) => song.artist && song.artist !== "Internet Archive")
+    .map((song) => [song.artist.toLowerCase(), song])).values()].slice(0, 12);
+
+  return (
+    <section className="shelf-section artists-section">
+      <div className="shelf-heading">
+        <div>
+          <h2>Top Artists</h2>
+          <p>Explore the artists behind your next favorite</p>
+        </div>
+      </div>
+      {artists.length ? (
+        <div className="artist-carousel">
+          {artists.map((song) => (
+            <button type="button" className="artist-tile" key={song.artist} onClick={() => onSelect(song.artist)}>
+              <img src={song.image} alt="" loading="lazy" />
+              <span>{song.artist}</span>
+            </button>
+          ))}
+        </div>
+      ) : (
+        <div className="shelf-status">Artists will appear as soon as tracks load.</div>
+      )}
+    </section>
   );
 };
 
