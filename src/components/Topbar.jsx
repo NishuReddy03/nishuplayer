@@ -1,3 +1,5 @@
+import { CatalogPoolBadge } from "./BrowseViews.jsx";
+
 // Moon Icon
 const MoonIcon = ({ size = 24 }) => (
   <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -38,6 +40,9 @@ const Topbar = ({
   activeFilter,
   onFilterChange,
   onRemix,
+  catalogPoolCount = 0,
+  isPoolHydrating = false,
+  onOpenExplore,
 }) => {
   const filterLanguages = {
     All: "all",
@@ -74,6 +79,11 @@ const Topbar = ({
             </button>
           )}
         </div>
+        <CatalogPoolBadge
+          count={catalogPoolCount}
+          isHydrating={isPoolHydrating}
+          onClick={onOpenExplore}
+        />
         <button
           type="button"
           className="theme-toggle"

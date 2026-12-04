@@ -62,6 +62,7 @@ const Sidebar = ({
   };
   const navItems = [
     { id: "home", label: "Home", icon: HomeIcon },
+    { id: "explore", label: "All Songs", icon: GlobeIcon },
     { id: "new-releases", label: "New Releases", icon: PlusIcon },
     { id: "top-charts", label: "Charts", icon: GlobeIcon },
     { id: "musicians", label: "Musicians", icon: MusicIcon },

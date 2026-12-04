@@ -7,7 +7,10 @@ import OfflinePinButton from "./components/OfflinePinButton.jsx";
 import {
   AlbumDetailModal,
   AlbumShelf,
+  CatalogPoolBadge,
   CoverImage,
+  EraFilterBar,
+  InfiniteTrackSentinel,
   MusicianDetailModal,
   MusicianShelf,
 } from "./components/BrowseViews.jsx";
@@ -102,6 +105,19 @@ const App = () => {
     trendingSongs,
     newReleases,
     latestReleases,
+    latestHasMore,
+    isLatestLoadingMore,
+    chartsSongs,
+    chartsHasMore,
+    isChartsLoading,
+    isChartsLoadingMore,
+    exploreTracks,
+    exploreEra,
+    exploreHasMore,
+    isExploreLoading,
+    isExploreLoadingMore,
+    catalogPoolCount,
+    isPoolHydrating,
     featuredAlbums,
     featuredMusicians,
     isTrendingLoading,
@@ -129,6 +145,13 @@ const App = () => {
     fetchTrending,
     fetchNewReleases,
     fetchLatestReleases,
+    loadMoreLatestReleases,
+    fetchExploreTracks,
+    loadMoreExploreTracks,
+    setExploreEra,
+    fetchTopCharts,
+    loadMoreTopCharts,
+    startBackgroundPoolHydration,
     fetchFeaturedAlbums,
     fetchFeaturedMusicians,
     fetchPersonalizedFeeds,
@@ -353,7 +376,8 @@ const App = () => {
       const queryLanguage = selectedLanguage === "all" ? "global" : selectedLanguage;
       let tracks = [];
       try {
-        tracks = await searchSongs(`${queryLanguage} high energy remix dance`, 0);
+        const searchResult = await searchSongs(`${queryLanguage} high energy remix dance`, 0);
+        tracks = Array.isArray(searchResult) ? searchResult : (searchResult?.tracks || []);
       } catch (error) {
         console.warn("Remix search failed; falling back to charts:", error);
       }
@@ -371,6 +395,14 @@ const App = () => {
     }
   };
 
+  // Non-blocking startup background catalog hydration (populates 400+ Latest + Classic tracks)
+  React.useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void startBackgroundPoolHydration(activeLanguage);
+    }, 50);
+    return () => window.clearTimeout(timer);
+  }, [activeLanguage, startBackgroundPoolHydration]);
+
   // Fetch collection when activeNav changes
   React.useEffect(() => {
     if (activeNav === "home") {
@@ -379,6 +411,8 @@ const App = () => {
       fetchLatestReleases(activeFilter);
       fetchFeaturedAlbums(activeFilter);
       fetchFeaturedMusicians(activeFilter);
+    } else if (activeNav === "explore" || activeNav === "free-music") {
+      fetchExploreTracks({ language: activeLanguage, era: exploreEra, page: 0, append: false });
     } else if (activeNav === "new-releases" || activeNav === "latest") {
       fetchLatestReleases(activeFilter);
       fetchNewReleases(activeLanguage);
@@ -388,10 +422,11 @@ const App = () => {
       fetchFeaturedMusicians(activeFilter);
     } else if (activeNav === "trending" || activeNav === "top-charts") {
       fetchTrending(activeLanguage);
-    } else if (activeNav === "free-music") {
-      fetchFreeMusic();
+      if (activeNav === "top-charts") {
+        fetchTopCharts(activeLanguage, { page: 0, append: false });
+      }
     }
-  }, [activeNav, activeLanguage, activeFilter, languageRefreshKey, feedRefreshKey, fetchTrending, fetchNewReleases, fetchLatestReleases, fetchFeaturedAlbums, fetchFeaturedMusicians, fetchFreeMusic]);
+  }, [activeNav, activeLanguage, activeFilter, languageRefreshKey, feedRefreshKey, fetchTrending, fetchNewReleases, fetchLatestReleases, fetchExploreTracks, fetchTopCharts, fetchFeaturedAlbums, fetchFeaturedMusicians]);
 
   React.useEffect(() => {
     if (activeNav === "home") fetchPersonalizedFeeds();
@@ -616,7 +651,9 @@ const App = () => {
     try {
       const songs = station.songs?.length
         ? station.songs
-        : await searchSongs(station.query || station.name || station.title, 0);
+        : await searchSongs(station.query || station.name || station.title, 0).then((res) => (
+          Array.isArray(res) ? res : (res?.tracks || [])
+        ));
       if (songs.length) {
         startRadioStation(station, songs);
       } else {
@@ -795,15 +832,60 @@ const App = () => {
     switch (activeNav) {
       case "home":
         return renderHomeFeed();
-      case "top-charts":
+      case "top-charts": {
+        const displayCharts = chartsSongs.length ? chartsSongs : languageCharts;
         return (
           <div className="page-content">
             <TopCharts
-              songs={languageCharts}
-              loading={isCatalogLoading}
-              onPlay={(song) => playSong(song, languageCharts)}
-              onPlayAll={() => playAll(languageCharts)}
+              songs={displayCharts}
+              loading={isChartsLoading && !displayCharts.length}
+              onPlay={(song) => playSong(song, displayCharts)}
+              onPlayAll={() => playAll(displayCharts)}
               onOpenMusician={openMusician}
+              maxItems={displayCharts.length}
+            />
+            {displayCharts.length > 0 && (
+              <InfiniteTrackSentinel
+                onLoadMore={() => loadMoreTopCharts(activeLanguage)}
+                hasMore={chartsHasMore}
+                loading={isChartsLoadingMore}
+                totalCount={displayCharts.length}
+                label="Load 100 More Tracks"
+              />
+            )}
+          </div>
+        );
+      }
+      case "explore":
+      case "free-music":
+        return (
+          <div className="page-content">
+            <div className="page-heading page-heading-row">
+              <div>
+                <p className="eyebrow">DEEP MULTI-SOURCE CATALOG</p>
+                <h1 className="section-title">{activeNav === "free-music" ? "Free Catalog" : "All Songs & Explore"}</h1>
+              </div>
+              <CatalogPoolBadge count={catalogPoolCount} isHydrating={isPoolHydrating} />
+            </div>
+            <EraFilterBar activeEra={exploreEra} onChange={setExploreEra} label="Filter song pool by era" />
+            <SongListView
+              title={`${exploreTracks.length.toLocaleString()} Playable Tracks`}
+              subtitle="Combined Latest Releases + Classic & Evergreen Hits from Jamendo, Audius & Internet Archive"
+              songs={exploreTracks}
+              loading={isExploreLoading}
+              onPlay={(song) => playSong(song, exploreTracks)}
+              onOpenMusician={openMusician}
+              onOpenAlbum={openAlbum}
+              emptyMessage="Hydrating multi-source song pool..."
+              footer={exploreTracks.length > 0 && (
+                <InfiniteTrackSentinel
+                  onLoadMore={loadMoreExploreTracks}
+                  hasMore={exploreHasMore}
+                  loading={isExploreLoadingMore}
+                  totalCount={exploreTracks.length}
+                  label="Load 100 More Tracks"
+                />
+              )}
             />
           </div>
         );
@@ -821,19 +903,30 @@ const App = () => {
       case "latest":
         return (
           <div className="page-content">
-            <div className="page-heading">
-              <p className="eyebrow">FRESHLY RELEASED</p>
-              <h1 className="section-title">Latest Releases</h1>
+            <div className="page-heading page-heading-row">
+              <div>
+                <p className="eyebrow">FRESHLY RELEASED</p>
+                <h1 className="section-title">Latest Releases</h1>
+              </div>
+              <CatalogPoolBadge count={catalogPoolCount} isHydrating={isPoolHydrating} onClick={() => setActiveNav("explore")} />
             </div>
-            <TrackCarousel
-              title="Latest Drops"
-              subtitle="New sounds, updated for your selection"
+            <SongListView
+              title={`Latest Drops (${latestReleases.length.toLocaleString()})`}
+              subtitle="New sounds from Jamendo, Audius & Internet Archive — scroll to load more"
               songs={latestReleases}
-              loading={isLatestReleasesLoading}
+              loading={isLatestReleasesLoading && !latestReleases.length}
               onPlay={(song) => playSong(song, latestReleases)}
               onOpenMusician={openMusician}
               onOpenAlbum={openAlbum}
-              sectionId="latest-releases"
+              footer={latestReleases.length > 0 && (
+                <InfiniteTrackSentinel
+                  onLoadMore={() => loadMoreLatestReleases(activeFilter)}
+                  hasMore={latestHasMore}
+                  loading={isLatestLoadingMore}
+                  totalCount={latestReleases.length}
+                  label="Load 100 More Tracks"
+                />
+              )}
             />
           </div>
         );
@@ -855,22 +948,6 @@ const App = () => {
           <div className="page-content">
             <div className="page-heading"><p className="eyebrow">FULL RELEASES</p><h1 className="section-title">Albums</h1></div>
             <AlbumShelf albums={featuredAlbums} loading={isAlbumsLoading} onOpenAlbum={openAlbum} onOpenMusician={openMusician} title="Latest Albums" />
-          </div>
-        );
-      case "free-music":
-        return (
-          <div className="page-content">
-            <div className="page-heading">
-              <p className="eyebrow">INDEPENDENT & OPEN AUDIO</p>
-              <h1 className="section-title">Free Catalog</h1>
-            </div>
-            <SongListView
-              title="Open-Music Picks"
-              songs={freeMusicSongs}
-              onPlay={(s) => playSong(s, freeMusicSongs)}
-              onOpenMusician={openMusician}
-              onOpenAlbum={openAlbum}
-            />
           </div>
         );
       case "offline":
@@ -895,9 +972,12 @@ const App = () => {
         };
         return (
           <div className="page-content library-view">
-            <div className="page-heading">
-              <p className="eyebrow">YOUR COLLECTION</p>
-              <h1 className="section-title">Library</h1>
+            <div className="page-heading page-heading-row">
+              <div>
+                <p className="eyebrow">YOUR COLLECTION</p>
+                <h1 className="section-title">Library</h1>
+              </div>
+              <CatalogPoolBadge count={catalogPoolCount} isHydrating={isPoolHydrating} onClick={() => setActiveNav("explore")} />
             </div>
             <div className="library-tabs" role="tablist" aria-label="Library sections">
               {[["liked", "Liked"], ["offline", "Offline Ready"], ["history", "History"]].map(([id, label]) => (
@@ -951,6 +1031,9 @@ const App = () => {
           activeFilter={activeFilter}
           onFilterChange={handleFilterChange}
           onRemix={handleStartLanguageRemix}
+          catalogPoolCount={catalogPoolCount}
+          isPoolHydrating={isPoolHydrating}
+          onOpenExplore={() => setActiveNav("explore")}
         />
       </div>
 
@@ -958,9 +1041,11 @@ const App = () => {
         <nav className="mobile-route-nav" aria-label="App sections">
           {[
             ["home", "Home"],
+            ["explore", "All Songs"],
+            ["latest", "Latest"],
             ["top-charts", "Charts"],
             ["musicians", "Musicians"],
-            ["offline", "Offline Ready"],
+            ["library", "Library"],
           ].map(([nav, label]) => (
             <button
               type="button"
@@ -1273,7 +1358,7 @@ const TrackCarousel = ({
   </section>
 );
 
-const TopCharts = ({ songs, loading, onPlay, onPlayAll, onViewAll, onOpenMusician }) => (
+const TopCharts = ({ songs, loading, onPlay, onPlayAll, onViewAll, onOpenMusician, maxItems = 25 }) => (
   <section className="shelf-section charts-section" aria-label="Top Charts">
     <div className="shelf-heading">
       <div>
@@ -1289,7 +1374,7 @@ const TopCharts = ({ songs, loading, onPlay, onPlayAll, onViewAll, onOpenMusicia
       <div className="shelf-status" role="status">Loading top charts...</div>
     ) : songs.length ? (
       <div className="charts-grid">
-        {songs.slice(0, 25).map((song, index) => (
+        {(maxItems > 0 ? songs.slice(0, maxItems) : songs).map((song, index) => (
           <div className="top-chart-row" key={song.id}>
             <span className="chart-rank">#{String(song.rank || index + 1).padStart(2, "0")}</span>
             <CoverImage src={song.image} alt="" loading="lazy" />
@@ -1406,21 +1491,23 @@ const TopArtists = ({ artists, loading, onSelect }) => {
   );
 };
 
-// Generic list view for Liked/History
-const SongListView = ({ title, subtitle, songs, onPlay, onOpenMusician, onOpenAlbum, emptyMessage }) => {
+// Generic list view for Liked/History/Explore/Latest
+const SongListView = ({ title, subtitle, songs, loading = false, onPlay, onOpenMusician, onOpenAlbum, emptyMessage, footer = null }) => {
   return (
     <div className="main-area-content">
       <div className="search-results-section">
         {title && <h2 className="section-title">{title}</h2>}
         {subtitle && <p className="library-subtitle">{subtitle}</p>}
-        {songs.length === 0 ? (
+        {loading && songs.length === 0 ? (
+          <div className="loading-spinner" role="status">Loading tracks...</div>
+        ) : songs.length === 0 ? (
           <div className="empty-message">{emptyMessage || "Nothing here yet. Start listening!"}</div>
         ) : (
           <div className="songs-grid">
             {songs.map((song) => (
               <div key={song.id} className="song-card" onClick={() => onPlay(song)}>
                 <div className="song-image-container">
-                  <CoverImage src={song.image} alt={song.title} className="song-image" />
+                  <CoverImage src={song.image} alt={song.title} className="song-image" loading="lazy" />
                   <button
                     className="card-play-btn"
                     onClick={(e) => {
@@ -1441,15 +1528,23 @@ const SongListView = ({ title, subtitle, songs, onPlay, onOpenMusician, onOpenAl
                     event.stopPropagation();
                     onOpenAlbum({ id: song.albumId, title: song.album, artist: song.artist, artistId: song.artistId, image: song.image, source: song.source });
                   }}>{song.album}</button>}
-                  <span className="song-source-badge">
-                    {song.source || (song.local ? "Local" : "Open Music")}
-                  </span>
+                  <div className="song-meta-row">
+                    <span className="song-source-badge">
+                      {song.source || (song.local ? "Local" : "Open Music")}
+                    </span>
+                    {song.releaseDate && (
+                      <span className="song-year-badge">
+                        {String(song.releaseDate).slice(0, 4)}
+                      </span>
+                    )}
+                  </div>
                   <OfflinePinButton song={song} compact />
                 </div>
               </div>
             ))}
           </div>
         )}
+        {footer}
       </div>
     </div>
   );

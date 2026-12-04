@@ -1,5 +1,6 @@
 import React from "react";
 import { getAlbumDetails, getMusicianProfile } from "../api.js";
+import { ERA_FILTERS } from "../utils/catalogPool.js";
 
 const EMPTY_ART = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 400 400'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop stop-color='%231c7c54'/%3E%3Cstop offset='1' stop-color='%23222438'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='400' height='400' fill='url(%23g)'/%3E%3Cpath d='M200 105v140a42 42 0 1 1-24-38V135l120-25v120a42 42 0 1 1-24-38V80z' fill='white' opacity='.72'/%3E%3C/svg%3E";
 
@@ -210,6 +211,91 @@ export const MusicianDetailModal = ({ musician, onClose, onOpenAlbum, onPlay }) 
           </div> : <p className="shelf-status">{loading ? "Loading discography..." : "No albums are available for this artist."}</p>}
         </section>
       </section>
+    </div>
+  );
+};
+
+export const EraFilterBar = ({ activeEra = "all", onChange, label = "Filter by era" }) => (
+  <div className="era-filter-row" role="group" aria-label={label}>
+    {ERA_FILTERS.map((era) => (
+      <button
+        key={era.id}
+        type="button"
+        className={`era-chip ${activeEra === era.id ? "active" : ""}`}
+        aria-pressed={activeEra === era.id}
+        onClick={() => onChange(era.id)}
+      >
+        {era.label}
+      </button>
+    ))}
+  </div>
+);
+
+export const CatalogPoolBadge = ({ count = 0, isHydrating = false, onClick, compact = false }) => {
+  const displayCount = count > 0 ? `${count.toLocaleString()}+` : "0";
+  const text = compact ? `${displayCount} Tracks` : `${displayCount} Playable Tracks Loaded`;
+  if (onClick) {
+    return (
+      <button
+        type="button"
+        className={`catalog-pool-badge ${isHydrating ? "hydrating" : ""}`}
+        onClick={onClick}
+        title={`${displayCount} Playable Tracks Loaded • Latest & Classics`}
+      >
+        <span className="pool-dot" aria-hidden="true" />
+        <span>{text}</span>
+        <span className="pool-badge-detail"> • Latest &amp; Classics</span>
+      </button>
+    );
+  }
+  return (
+    <span className={`catalog-pool-badge static ${isHydrating ? "hydrating" : ""}`}>
+      <span className="pool-dot" aria-hidden="true" />
+      <span>{text}</span>
+      <span className="pool-badge-detail"> • Latest &amp; Classics</span>
+    </span>
+  );
+};
+
+export const InfiniteTrackSentinel = ({
+  onLoadMore,
+  hasMore = true,
+  loading = false,
+  totalCount = 0,
+  label = "Load 100 More Tracks",
+}) => {
+  const sentinelRef = React.useRef(null);
+  const onLoadMoreRef = React.useRef(onLoadMore);
+  onLoadMoreRef.current = onLoadMore;
+
+  React.useEffect(() => {
+    const node = sentinelRef.current;
+    if (!node || !hasMore || typeof IntersectionObserver === "undefined") return undefined;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting) && !loading) {
+          onLoadMoreRef.current?.();
+        }
+      },
+      { rootMargin: "320px 0px" },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [hasMore, loading, totalCount]);
+
+  if (!hasMore && !loading) return null;
+
+  return (
+    <div ref={sentinelRef} className="infinite-scroll-footer">
+      <button
+        type="button"
+        className="load-more-btn"
+        onClick={() => onLoadMore?.()}
+        disabled={loading}
+      >
+        {loading ? "Loading more tracks..." : label}
+      </button>
     </div>
   );
 };

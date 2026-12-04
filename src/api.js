@@ -1,4 +1,5 @@
 import { getTimeOfDayMood } from "./taste.js";
+import { classifyTrackEras, dedupeTracks, upsertCatalogTracks } from "./utils/catalogPool.js";
 
 const JAMENDO_BASE = "https://api.jamendo.com/v3.0";
 const JAMENDO_CLIENT_ID = import.meta.env.VITE_JAMENDO_CLIENT_ID || "56d30c95";
@@ -95,18 +96,22 @@ const getJamendoTracks = async ({
   search = "",
   fuzzytags = [],
   language = "",
-  order = "popularity_total_desc",
+  order = "popularity_total",
   datebetween = "",
-  type = "",
-  limit = 20,
+  type = "single albumtrack",
+  limit = 200,
   page = 0,
+  offset,
 } = {}) => {
+  const resolvedLimit = Math.min(200, Math.max(1, Number(limit) || 200));
+  const resolvedOffset = offset !== undefined ? Number(offset) || 0 : page * resolvedLimit;
   const params = new URLSearchParams({
     client_id: JAMENDO_CLIENT_ID,
     format: "json",
     order,
-    limit: String(limit),
-    offset: String(page * limit),
+    limit: String(resolvedLimit),
+    offset: String(resolvedOffset),
+    type: type || "single albumtrack",
     audioformat: "mp32",
     audiodlformat: "mp32",
     imagesize: "500",
@@ -115,7 +120,6 @@ const getJamendoTracks = async ({
   if (language) params.set("lang", language);
   if (fuzzytags.length) params.set("fuzzytags", fuzzytags.join(" "));
   if (datebetween) params.set("datebetween", datebetween);
-  if (type) params.set("type", type);
 
   const data = await fetchJson(`${JAMENDO_BASE}/tracks/?${params}`);
   if (data?.headers?.status !== "success") {
@@ -134,16 +138,25 @@ const getAudiusHost = () => {
         const hosts = Array.isArray(data?.data)
           ? data.data.filter((host) => typeof host === "string" && /^https?:\/\//i.test(host))
           : [];
-        const healthChecks = await Promise.all(hosts.map(async (host) => {
-          const health = await fetchJson(
-            `${host}/health_check?app_name=${encodeURIComponent(AUDIUS_APP_NAME)}`,
-            5000,
-          );
-          return health ? host : null;
-        }));
-        const healthyHost = healthChecks.find(Boolean) || null;
-        if (!healthyHost) audiusHostPromise = null;
-        return healthyHost;
+        if (hosts.includes(AUDIUS_DISCOVERY_URL)) return AUDIUS_DISCOVERY_URL;
+        const candidates = hosts.slice(0, 6);
+        if (!candidates.length) {
+          audiusHostPromise = null;
+          return null;
+        }
+        try {
+          return await Promise.any(candidates.map(async (host) => {
+            const health = await fetchJson(
+              `${host}/health_check?app_name=${encodeURIComponent(AUDIUS_APP_NAME)}`,
+              3500,
+            );
+            if (!health) throw new Error("Unhealthy Audius node");
+            return host;
+          }));
+        } catch {
+          audiusHostPromise = null;
+          return null;
+        }
       })
       .catch((error) => {
         audiusHostPromise = null;
@@ -187,21 +200,31 @@ const getAudiusTracks = async ({
   query = "",
   sortMethod = "",
   time = "",
-  limit = 20,
+  limit = 100,
   page = 0,
+  offset,
 } = {}) => {
   const host = await getAudiusHost();
   if (!host) return [];
 
+  const resolvedLimit = Math.min(100, Math.max(1, Number(limit) || 100));
+  const resolvedOffset = offset !== undefined ? Number(offset) || 0 : page * resolvedLimit;
+  const isTrendingEndpoint = endpoint === "/v1/tracks/trending";
+  const effectiveEndpoint = isTrendingEndpoint && resolvedOffset > 200
+    ? "/v1/tracks/search"
+    : endpoint;
+  const effectiveQuery = isTrendingEndpoint && resolvedOffset > 200 && !query
+    ? (time === "allTime" ? "classic" : "music")
+    : query;
   const params = new URLSearchParams({
     app_name: AUDIUS_APP_NAME,
-    limit: String(limit),
-    offset: String(page * limit),
+    limit: String(resolvedLimit),
+    offset: String(resolvedOffset),
   });
-  if (query) params.set("query", query);
+  if (effectiveQuery) params.set("query", effectiveQuery);
   if (sortMethod) params.set("sort_method", sortMethod);
-  if (time) params.set("time", time);
-  const data = await fetchJson(`${host}${endpoint}?${params}`);
+  if (time && effectiveEndpoint === "/v1/tracks/trending") params.set("time", time);
+  const data = await fetchJson(`${host}${effectiveEndpoint}?${params}`);
   return (data?.data || [])
     .map((track) => mapAudiusTrack(track, host))
     .filter((song) => song.url);
@@ -384,17 +407,18 @@ const parseProviderId = (id = "") => {
     : [String(id).slice(0, separator), String(id).slice(separator + 1)];
 };
 
-export const getLatestReleases = async ({ limit = 24, filter = "All" } = {}) => {
+export const getLatestReleases = async ({ limit = 200, filter = "All", page = 0 } = {}) => {
   const selectedFilter = String(filter || "All").trim();
   const language = selectedFilter.toLowerCase();
   const isAll = language === "all";
   const isEnglish = language === "english";
-  const targetCount = Math.min(20, limit);
-  const [weeklyAudius, latestJamendo] = await Promise.all([
+  const targetCount = Math.min(80, limit);
+  const [weeklyAudius, latestJamendo, archiveLatest] = await Promise.all([
     getAudiusTracks({
       endpoint: "/v1/tracks/trending",
       time: "week",
-      limit: 25,
+      limit: 100,
+      page,
     }),
     getJamendoTracks({
       search: isAll || isEnglish ? "" : selectedFilter,
@@ -402,7 +426,16 @@ export const getLatestReleases = async ({ limit = 24, filter = "All" } = {}) => 
       language: isEnglish ? "en" : "",
       order: "releasedate_desc",
       type: "single albumtrack",
-      limit: 25,
+      limit: 200,
+      page,
+    }),
+    getArchiveTracks({
+      query: isAll || isEnglish
+        ? "mediatype:(audio) AND format:(MP3)"
+        : archiveLanguageQuery(selectedFilter),
+      limit: 24,
+      page,
+      newest: true,
     }),
   ]);
   const matchesFilter = (song) => {
@@ -425,28 +458,31 @@ export const getLatestReleases = async ({ limit = 24, filter = "All" } = {}) => 
     return terms.some((term) => (` ${content} `).includes(` ${normalize(term)} `))
       || (languageCodes[language] || []).includes(languageCode);
   };
-  let songs = combineSongs([weeklyAudius, latestJamendo], limit, language, true);
+  let songs = combineSongs([weeklyAudius, latestJamendo, archiveLatest], limit, language, true);
   if (!isAll) songs = songs.filter(matchesFilter);
 
-  if (!isAll && songs.length < 12) {
+  if (!isAll && songs.length < 40) {
     const searchTerm = selectedFilter;
     const [audiusResults, jamendoSongs, archiveSongs] = await Promise.all([
       Promise.all(["songs", "music"].map((term) => getAudiusTracks({
         endpoint: "/v1/tracks/search",
         query: `${searchTerm} ${term}`,
         sortMethod: "recent",
-        limit: 25,
+        limit: 100,
+        page,
       }))),
       getJamendoTracks({
         search: searchTerm,
         language: isEnglish ? "en" : "",
         order: "releasedate_desc",
         type: "single albumtrack",
-        limit: 25,
+        limit: 200,
+        page,
       }),
       getArchiveTracks({
         query: archiveLanguageQuery(searchTerm),
-        limit: 25,
+        limit: 24,
+        page,
         newest: true,
       }),
     ]);
@@ -458,16 +494,19 @@ export const getLatestReleases = async ({ limit = 24, filter = "All" } = {}) => 
       getAudiusTracks({
         endpoint: "/v1/tracks/trending",
         time: "week",
-        limit: 25,
+        limit: 100,
+        page,
       }),
       getJamendoTracks({
         order: "releasedate_desc",
         type: "single albumtrack",
-        limit: 25,
+        limit: 200,
+        page,
       }),
       getArchiveTracks({
         query: "mediatype:(audio) AND format:(MP3)",
-        limit: 25,
+        limit: 24,
+        page,
         newest: true,
       }),
     ]);
@@ -479,10 +518,11 @@ export const getLatestReleases = async ({ limit = 24, filter = "All" } = {}) => 
     );
   }
 
+  upsertCatalogTracks(songs, { eraHint: "latest", languageHint: language });
   return songs;
 };
 
-export const getFeaturedAlbums = async ({ top = false, limit = 20, filter = "All" } = {}) => {
+export const getFeaturedAlbums = async ({ top = false, limit = 40, filter = "All" } = {}) => {
   const order = top ? "popularity_week" : "releasedate_desc";
   const query = filter === "All" ? "" : filter;
   const collections = await Promise.all([
@@ -531,15 +571,16 @@ export const getAlbumDetails = async (album) => {
   } else if (source === "aud" && sourceId) {
     const host = await getAudiusHost();
     if (host) {
-      const params = new URLSearchParams({ app_name: AUDIUS_APP_NAME });
+      const params = new URLSearchParams({ app_name: AUDIUS_APP_NAME, limit: "100" });
       const data = await fetchJson(`${host}/v1/playlists/${encodeURIComponent(sourceId)}/tracks?${params}`);
       tracks = (data?.data || []).map((track) => mapAudiusTrack(track, host)).filter((song) => song.url);
     }
   }
+  if (tracks.length) upsertCatalogTracks(tracks);
   return { ...value, tracks };
 };
 
-export const getFeaturedMusicians = async ({ limit = 20, filter = "All" } = {}) => combineById(
+export const getFeaturedMusicians = async ({ limit = 40, filter = "All" } = {}) => combineById(
   await Promise.all([
     getJamendoArtists({ limit, query: filter === "All" ? "" : filter }),
     getAudiusArtists({ limit, query: filter === "All" ? "" : filter }),
@@ -624,19 +665,22 @@ export const getMusicianProfile = async (musician) => {
       fetchJson(`${JAMENDO_BASE}/artists/albums/?${albumsParams}`),
       fetchJson(`${JAMENDO_BASE}/artists/tracks/?${tracksParams}`),
     ]);
+    const tracks = (tracksData?.headers?.status === "success" ? tracksData.results || [] : [])
+      .map(mapJamendoTrack).filter((song) => song.url);
+    if (tracks.length) upsertCatalogTracks(tracks);
     return {
       ...value,
       albums: (albumsData?.results || []).map(mapJamendoAlbum),
-      tracks: (tracksData?.headers?.status === "success" ? tracksData.results || [] : [])
-        .map(mapJamendoTrack).filter((song) => song.url),
+      tracks,
     };
   }
   if (source === "aud" && sourceId) {
     const host = await getAudiusHost();
     if (host) {
-      const params = new URLSearchParams({ app_name: AUDIUS_APP_NAME });
+      const params = new URLSearchParams({ app_name: AUDIUS_APP_NAME, limit: "100" });
       const data = await fetchJson(`${host}/v1/users/${encodeURIComponent(sourceId)}/tracks?${params}`);
       const tracks = (data?.data || []).map((track) => mapAudiusTrack(track, host)).filter((song) => song.url);
+      if (tracks.length) upsertCatalogTracks(tracks);
       return { ...value, tracks, albums: [] };
     }
   }
@@ -677,26 +721,79 @@ const mapArchiveItem = (item, metadata, mp3) => {
   };
 };
 
-const getArchiveTracks = async ({ query, limit = 8, page = 0, newest = false } = {}) => {
+const archiveMetadataCache = new Map();
+const MAX_ARCHIVE_CONCURRENCY = 4;
+let archiveActiveRequests = 0;
+const archiveWaiters = [];
+
+const withArchiveSlot = async (fn) => {
+  if (archiveActiveRequests >= MAX_ARCHIVE_CONCURRENCY) {
+    await new Promise((resolve) => archiveWaiters.push(resolve));
+  }
+  archiveActiveRequests += 1;
+  try {
+    return await fn();
+  } finally {
+    archiveActiveRequests -= 1;
+    const next = archiveWaiters.shift();
+    if (next) next();
+  }
+};
+
+const mapWithConcurrency = async (items, concurrency, worker) => {
+  const results = new Array(items.length);
+  let cursor = 0;
+  const runWorker = async () => {
+    while (cursor < items.length) {
+      const index = cursor;
+      cursor += 1;
+      results[index] = await worker(items[index], index);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, runWorker));
+  return results;
+};
+
+const getArchiveTracks = async ({
+  query,
+  limit = 12,
+  page = 0,
+  newest = false,
+  sortBy = "",
+} = {}) => {
   const params = new URLSearchParams();
   params.set(
     "q",
-    query || "mediatype:(audio) AND format:(MP3) AND (licenseurl:(*publicdomain*) OR title:(live))",
+    query || "mediatype:(audio) AND format:(MP3)",
   );
-  ["identifier", "title", "creator", "publicdate"].forEach((field) => params.append("fl[]", field));
-  params.set("rows", String(Math.min(limit * 2, 20)));
+  ["identifier", "title", "creator", "publicdate", "date", "downloads"].forEach((field) => params.append("fl[]", field));
+  params.set("rows", "100");
   params.set("page", String(page + 1));
   params.set("output", "json");
-  if (newest) params.append("sort[]", "publicdate desc");
+  if (sortBy === "downloads" || (!newest && !sortBy)) {
+    params.append("sort[]", "downloads desc");
+  } else if (newest || sortBy === "publicdate") {
+    params.append("sort[]", "publicdate desc");
+  }
 
-  const data = await fetchJson(`${ARCHIVE_BASE}/advancedsearch.php?${params}`);
+  const data = await withArchiveSlot(() => fetchJson(`${ARCHIVE_BASE}/advancedsearch.php?${params}`, 8000));
   const items = data?.response?.docs || [];
-  const itemsWithMetadata = await Promise.all(items.map(async (item) => {
-    const metadata = await fetchJson(`${ARCHIVE_BASE}/metadata/${encodeURIComponent(item.identifier)}`);
-    const mp3 = metadata?.files?.find((file) => file.name?.toLowerCase().endsWith(".mp3"));
-    if (!metadata || !mp3) return null;
-    return mapArchiveItem(item, metadata.metadata || {}, mp3);
-  }));
+  const resolveCap = Math.min(items.length, Math.max(8, Math.min(limit, 12)));
+  const itemsWithMetadata = await mapWithConcurrency(
+    items.slice(0, resolveCap),
+    MAX_ARCHIVE_CONCURRENCY,
+    async (item) => {
+      if (!item?.identifier) return null;
+      let metadata = archiveMetadataCache.get(item.identifier);
+      if (!metadata) {
+        metadata = await withArchiveSlot(() => fetchJson(`${ARCHIVE_BASE}/metadata/${encodeURIComponent(item.identifier)}`, 4500));
+        if (metadata) archiveMetadataCache.set(item.identifier, metadata);
+      }
+      const mp3 = metadata?.files?.find((file) => file.name?.toLowerCase().endsWith(".mp3"));
+      if (!metadata || !mp3) return null;
+      return mapArchiveItem(item, metadata.metadata || {}, mp3);
+    },
+  );
   return itemsWithMetadata.filter(Boolean).slice(0, limit);
 };
 
@@ -721,17 +818,14 @@ const relevanceScore = (song, language) => {
   ), 0);
 };
 
-const combineSongs = (collections, limit, language = "", newest = false) => {
-  const songsByName = new Map();
-  collections.flat().forEach((song, index) => {
-    if (!song.url) return;
-    const key = `${normalize(song.title)}|${normalize(song.artist)}`;
-    if (!key.replace("|", "")) return;
-    const candidate = { song, index, score: relevanceScore(song, language) };
-    const current = songsByName.get(key);
-    if (!current || candidate.score > current.score) songsByName.set(key, candidate);
-  });
-  return [...songsByName.values()]
+const combineSongs = (collections, limit = 400, language = "", newest = false) => {
+  const deduped = dedupeTracks(collections.flat());
+  const ranked = deduped.map((song, index) => ({
+    song,
+    index,
+    score: relevanceScore(song, language),
+  }));
+  return ranked
     .sort((left, right) => {
       if (newest) {
         const leftDate = Date.parse(left.song.releaseDate || "") || 0;
@@ -748,18 +842,22 @@ const archiveLanguageQuery = (language) => (
   `(${language} songs OR ${language} music) AND mediatype:(audio) AND format:(MP3)`
 );
 
-const getWeeklyRiserRequests = ({ language = "", limit = 20, page = 0 } = {}) => [
+const archiveClassicLanguageQuery = (language) => (
+  `(${language} classic OR ${language} old OR ${language} retro OR ${language} songs) AND mediatype:(audio) AND format:(MP3)`
+);
+
+const getWeeklyRiserRequests = ({ language = "", limit = 200, page = 0 } = {}) => [
   getAudiusTracks({
     endpoint: "/v1/tracks/trending",
     time: "week",
-    limit,
+    limit: Math.min(100, limit),
     page,
   }),
-  getJamendoTracks({ language, order: "listens_week_desc", limit, page }),
-  getJamendoTracks({ language, order: "buzzrate_desc", limit, page }),
+  getJamendoTracks({ language, order: "listens_week_desc", limit: Math.min(200, limit), page }),
+  getJamendoTracks({ language, order: "buzzrate_desc", limit: Math.min(200, limit), page }),
 ];
 
-const getLanguageTracks = async (language, { newest = false, limit = 20, page = 0 } = {}) => {
+const getLanguageTracks = async (language, { newest = false, limit = 160, page = 0 } = {}) => {
   const languageKey = language.toLowerCase();
   const releaseWindow = getRollingReleaseWindow();
   const releaseOptions = newest
@@ -779,28 +877,32 @@ const getLanguageTracks = async (language, { newest = false, limit = 20, page = 
     });
 
   if (languageKey === "all" && !newest) {
-    return combineSongs(await Promise.all(weeklyRequests), limit);
+    const songs = combineSongs(await Promise.all(weeklyRequests), limit);
+    upsertCatalogTracks(songs, { eraHint: "latest" });
+    return songs;
   }
 
   if (languageKey === "electronic" || languageKey === "hip-hop") {
     const query = languageKey === "hip-hop" ? "hip hop" : languageKey;
-    return combineSongs(await Promise.all([
+    const songs = combineSongs(await Promise.all([
       getAudiusTracks({
         endpoint: "/v1/tracks/search",
         query: `${query} music`,
         sortMethod: audiusSortMethod,
-        limit,
+        limit: 100,
         page,
       }),
       getJamendoTracks({
         search: query,
         fuzzytags: [query],
         order,
-        limit,
+        limit: 200,
         page,
         ...releaseOptions,
       }),
     ]), limit);
+    upsertCatalogTracks(songs, { eraHint: newest ? "latest" : "", languageHint: languageKey });
+    return songs;
   }
 
   const requests = languageKey === "english"
@@ -809,20 +911,20 @@ const getLanguageTracks = async (language, { newest = false, limit = 20, page = 
         endpoint: "/v1/tracks/search",
         query: "english music",
         sortMethod: audiusSortMethod,
-        limit,
+        limit: 100,
         page,
       }),
-      getJamendoTracks({ language: "en", order, limit, page, ...releaseOptions }),
+      getJamendoTracks({ language: "en", order, limit: 200, page, ...releaseOptions }),
     ]
     : (() => {
       if (languageKey === "all") {
         return [
-          getJamendoTracks({ order, limit, page, ...releaseOptions }),
+          getJamendoTracks({ order, limit: 200, page, ...releaseOptions }),
           getAudiusTracks({
             endpoint: "/v1/tracks/search",
             query: newest ? "music" : "",
             sortMethod: audiusSortMethod,
-            limit,
+            limit: 100,
             page,
           }),
         ];
@@ -833,19 +935,19 @@ const getLanguageTracks = async (language, { newest = false, limit = 20, page = 
           endpoint: "/v1/tracks/search",
           query: `${search} music`,
           sortMethod: audiusSortMethod,
-          limit,
+          limit: 100,
           page,
         }),
         getAudiusTracks({
           endpoint: "/v1/tracks/search",
           query: `${search} songs`,
           sortMethod: audiusSortMethod,
-          limit,
+          limit: 100,
           page,
         }),
-        getJamendoTracks({ search, order, limit, page, ...releaseOptions }),
-        getJamendoTracks({ fuzzytags: [search, "indian"], order, limit, page, ...releaseOptions }),
-        getArchiveTracks({ query: archiveLanguageQuery(search), limit: 8, page, newest }),
+        getJamendoTracks({ search, order, limit: 200, page, ...releaseOptions }),
+        getJamendoTracks({ fuzzytags: [search, "indian"], order, limit: 200, page, ...releaseOptions }),
+        getArchiveTracks({ query: archiveLanguageQuery(search), limit: 24, page, newest }),
       ];
     })();
 
@@ -855,32 +957,43 @@ const getLanguageTracks = async (language, { newest = false, limit = 20, page = 
     languageKey,
     newest,
   );
-  return newest ? songs.filter((song) => isInReleaseWindow(song, releaseWindow)) : songs;
+  const filtered = newest ? songs.filter((song) => isInReleaseWindow(song, releaseWindow)) : songs;
+  const result = newest && filtered.length < 20 ? songs.slice(0, limit) : filtered;
+  upsertCatalogTracks(result, { eraHint: newest ? "latest" : "", languageHint: languageKey });
+  return result;
 };
 
-const getProviderTracks = async ({ query = "", limit = 20, page = 0, newest = false }) => {
+const getProviderTracks = async ({ query = "", limit = 200, page = 0, newest = false, era = "all" } = {}) => {
   const releaseWindow = getRollingReleaseWindow();
-  const releaseOptions = newest
-    ? {
-      datebetween: `${releaseWindow.start}_${releaseWindow.end}`,
-      type: "single albumtrack",
-    }
-    : {};
+  const eraKey = String(era || "all").toLowerCase();
+  const datebetween = eraKey === "latest"
+    ? "2025-01-01_2026-12-31"
+    : eraKey === "2010s"
+      ? "2010-01-01_2019-12-31"
+      : eraKey === "classics"
+        ? "1990-01-01_2009-12-31"
+        : newest
+          ? `${releaseWindow.start}_${releaseWindow.end}`
+          : "";
+  const extraFuzzyTags = eraKey === "instrumental"
+    ? ["instrumental", "remix", "lofi"]
+    : styleTags.filter((tag) => query.toLowerCase().includes(tag));
   const [jamendo, audius, archive] = await Promise.all([
     getJamendoTracks({
       search: query,
-      fuzzytags: styleTags.filter((tag) => query.toLowerCase().includes(tag)),
-      order: newest ? "releasedate_desc" : "popularity_total_desc",
-      ...releaseOptions,
-      limit,
+      fuzzytags: extraFuzzyTags,
+      order: newest || eraKey === "latest" ? "releasedate_desc" : "popularity_total",
+      datebetween,
+      type: "single albumtrack",
+      limit: 200,
       page,
     }),
     getAudiusTracks({
       endpoint: query || newest ? "/v1/tracks/search" : "/v1/tracks/trending",
       query: query || (newest ? "music" : ""),
-      sortMethod: newest ? "recent" : "",
-      time: newest || query ? "" : "week",
-      limit,
+      sortMethod: newest || eraKey === "latest" ? "recent" : "",
+      time: newest || query ? "" : (eraKey === "classics" ? "allTime" : "week"),
+      limit: 100,
       page,
     }),
     newest && !query
@@ -888,16 +1001,205 @@ const getProviderTracks = async ({ query = "", limit = 20, page = 0, newest = fa
       : getArchiveTracks({
         query: query
           ? `${query} AND mediatype:(audio) AND format:(MP3)`
-          : "mediatype:(audio) AND format:(MP3) AND (licenseurl:(*publicdomain*) OR title:(live))",
-        limit: 8,
+          : "mediatype:(audio) AND format:(MP3)",
+        limit: 24,
         page,
-        newest,
+        newest: newest || eraKey === "latest",
+        sortBy: eraKey === "latest" ? "publicdate" : "downloads",
       }),
   ]);
-  const songs = combineSongs([jamendo, audius, archive], limit, "", newest);
-  return newest
+  const songs = combineSongs([jamendo, audius, archive], limit, "", newest || eraKey === "latest");
+  const result = newest && songs.some((song) => isInReleaseWindow(song, releaseWindow))
     ? songs.filter((song) => isInReleaseWindow(song, releaseWindow))
     : songs;
+  upsertCatalogTracks(result, { eraHint: eraKey !== "all" ? eraKey : (newest ? "latest" : "") });
+  return result;
+};
+
+export const fetchDeepSongPool = async ({
+  language = "all",
+  page = 0,
+  era = "all",
+  limit = 600,
+  onBatch,
+} = {}) => {
+  const languageKey = String(language || "all").trim().toLowerCase();
+  const eraKey = String(era || "all").trim().toLowerCase();
+  const isAllLang = languageKey === "all";
+  const isEnglish = languageKey === "english" || languageKey === "en";
+  const searchTerm = isAllLang ? "" : (languageQueries[languageKey]?.search || languageKey);
+
+  const tasks = [];
+  const enqueue = (promise, eraHint) => {
+    tasks.push(
+      promise
+        .then((tracks) => {
+          const tagged = (tracks || []).map((track) => ({
+            ...track,
+            eraTags: classifyTrackEras(track, eraHint),
+          }));
+          if (tagged.length) {
+            upsertCatalogTracks(tagged, { eraHint, languageHint: languageKey });
+          }
+          return tagged;
+        })
+        .catch(() => []),
+    );
+  };
+
+  if (eraKey === "all" || eraKey === "latest" || eraKey === "2025-2026") {
+    enqueue(getJamendoTracks({
+      search: isAllLang || isEnglish ? "" : searchTerm,
+      fuzzytags: isAllLang || isEnglish ? [] : [searchTerm],
+      language: isEnglish ? "en" : "",
+      order: "releasedate_desc",
+      type: "single albumtrack",
+      limit: 200,
+      page,
+    }), "latest");
+
+    enqueue(getAudiusTracks({
+      endpoint: "/v1/tracks/trending",
+      time: "week",
+      limit: 100,
+      page,
+    }), "latest");
+
+    if (!isAllLang) {
+      enqueue(getAudiusTracks({
+        endpoint: "/v1/tracks/search",
+        query: `${searchTerm} music`,
+        sortMethod: "recent",
+        limit: 100,
+        page,
+      }), "latest");
+    }
+
+    enqueue(getArchiveTracks({
+      query: searchTerm ? archiveLanguageQuery(searchTerm) : "mediatype:(audio) AND format:(MP3)",
+      limit: 24,
+      page,
+      newest: true,
+      sortBy: "publicdate",
+    }), "latest");
+  }
+
+  if (eraKey === "all" || eraKey === "classics" || eraKey === "2010s") {
+    const classicWindow = eraKey === "2010s"
+      ? "2010-01-01_2019-12-31"
+      : eraKey === "classics"
+        ? "1990-01-01_2009-12-31"
+        : "1990-01-01_2022-12-31";
+    const classicHint = eraKey === "2010s" ? "2010s" : "classics";
+
+    enqueue(getJamendoTracks({
+      search: isAllLang || isEnglish ? "" : searchTerm,
+      language: isEnglish ? "en" : "",
+      order: "popularity_total",
+      type: "single albumtrack",
+      limit: 200,
+      page,
+    }), classicHint);
+
+    enqueue(getJamendoTracks({
+      search: isAllLang || isEnglish ? "" : searchTerm,
+      language: isEnglish ? "en" : "",
+      datebetween: classicWindow,
+      order: "listens_total",
+      type: "single albumtrack",
+      limit: 200,
+      page,
+    }), classicHint);
+
+    enqueue(getAudiusTracks({
+      endpoint: "/v1/tracks/trending",
+      time: "allTime",
+      limit: 100,
+      page,
+    }), classicHint);
+
+    if (eraKey === "all" || eraKey === "2010s") {
+      enqueue(getAudiusTracks({
+        endpoint: "/v1/tracks/trending",
+        time: "month",
+        limit: 100,
+        page,
+      }), eraKey === "2010s" ? "2010s" : "");
+    }
+
+    if (!isAllLang) {
+      enqueue(getAudiusTracks({
+        endpoint: "/v1/tracks/search",
+        query: `${searchTerm} classic hits`,
+        limit: 100,
+        page,
+      }), classicHint);
+    }
+
+    enqueue(getArchiveTracks({
+      query: searchTerm ? archiveClassicLanguageQuery(searchTerm) : "mediatype:(audio) AND format:(MP3)",
+      limit: 24,
+      page,
+      newest: false,
+      sortBy: "downloads",
+    }), classicHint);
+  }
+
+  if (eraKey === "instrumental") {
+    enqueue(getJamendoTracks({
+      search: searchTerm,
+      fuzzytags: ["instrumental", "electronic", "lofi", "ambient"],
+      order: "popularity_total",
+      type: "single albumtrack",
+      limit: 200,
+      page,
+    }), "instrumental");
+
+    enqueue(getJamendoTracks({
+      search: searchTerm,
+      fuzzytags: ["remix", "acoustic", "chill"],
+      order: "releasedate_desc",
+      type: "single albumtrack",
+      limit: 200,
+      page,
+    }), "instrumental");
+
+    enqueue(getAudiusTracks({
+      endpoint: "/v1/tracks/search",
+      query: [searchTerm, "instrumental remix lofi"].filter(Boolean).join(" "),
+      limit: 100,
+      page,
+    }), "instrumental");
+
+    enqueue(getArchiveTracks({
+      query: `${searchTerm ? `${searchTerm} AND ` : ""}(instrumental OR remix OR acoustic) AND mediatype:(audio) AND format:(MP3)`,
+      limit: 24,
+      page,
+      newest: false,
+      sortBy: "downloads",
+    }), "instrumental");
+  }
+
+  const collected = [];
+  if (onBatch) {
+    await Promise.all(tasks.map((task) => task.then((batch) => {
+      if (batch.length) {
+        collected.push(batch);
+        onBatch(dedupeTracks(collected.flat()).slice(0, limit));
+      }
+      return batch;
+    })));
+  } else {
+    const results = await Promise.all(tasks);
+    collected.push(...results);
+  }
+
+  const tracks = dedupeTracks(collected.flat()).slice(0, limit);
+  return {
+    tracks,
+    page,
+    hasMore: tracks.length >= 25,
+  };
 };
 
 const catalogLanguage = (language = "hindi") => {
@@ -913,7 +1215,7 @@ const getMusicBrainzArtistsByLanguage = async (language) => {
     fmt: "json",
     limit: "20",
   });
-  const data = await fetchJson(`${MUSICBRAINZ_BASE}/artist/?${params}`, 7000);
+  const data = await fetchMusicBrainzJson(`${MUSICBRAINZ_BASE}/artist/?${params}`);
   return (data?.artists || []).map((artist) => ({
     id: artist.id ? `mb-${artist.id}` : "",
     name: artist.name || "",
@@ -1060,11 +1362,15 @@ export const getArtistsByLanguage = async (language = "hindi") => {
   }))).slice(0, 20);
 };
 
-export const getTopCharts = async (language = "hindi") => {
+export const getTopCharts = async (language = "hindi", { page = 0, limit = 100 } = {}) => {
   const key = catalogLanguage(language);
-  let songs = await getLanguageTracks(key, { limit: 25 });
+  let songs = await getLanguageTracks(key, { limit, page });
 
-  if (!songs.length && key === "all") songs = await getProviderTracks({ limit: 25 });
+  if (!songs.length && key === "all") songs = await getProviderTracks({ limit, page });
+  if (songs.length < limit) {
+    const deep = await fetchDeepSongPool({ language: key, page, era: "all", limit });
+    songs = dedupeTracks([...songs, ...deep.tracks]);
+  }
 
   const storageKey = `nishu_charts_${key}`;
   let previousRanks = {};
@@ -1078,9 +1384,10 @@ export const getTopCharts = async (language = "hindi") => {
       console.warn("Could not read previous chart ranks:", error);
     }
   }
-  const currentRanks = {};
-  const rankedSongs = songs.slice(0, 25).map((song, index) => {
-    const rank = index + 1;
+  const rankOffset = page * limit;
+  const currentRanks = page === 0 ? {} : { ...previousRanks };
+  const rankedSongs = songs.slice(0, limit).map((song, index) => {
+    const rank = rankOffset + index + 1;
     const oldRank = previousRanks[song.id];
     currentRanks[song.id] = rank;
     const rankMovement = oldRank === undefined
@@ -1095,6 +1402,7 @@ export const getTopCharts = async (language = "hindi") => {
       console.warn("Could not save chart ranks:", error);
     }
   }
+  upsertCatalogTracks(rankedSongs, { languageHint: key });
   return rankedSongs;
 };
 
@@ -1122,44 +1430,169 @@ export const getBestOfYear = async (year = 2026, language = "hindi") => {
       order: "popularity_total",
       datebetween: `${yearStart}_${yearEnd}`,
       type: "single albumtrack",
-      limit: 30,
+      limit: 200,
     }),
     getAudiusTracks({
       endpoint: "/v1/tracks/search",
       query: [languageQuery, year, "music"].filter(Boolean).join(" "),
       sortMethod: "recent",
-      limit: 30,
+      limit: 100,
     }),
   ]);
-  const yearSongs = combineSongs([jamendo, audius], 20, key)
+  const yearSongs = combineSongs([jamendo, audius], 100, key)
     .filter((song) => String(song.releaseDate || "").slice(0, 4) === String(year));
+  upsertCatalogTracks(yearSongs, { eraHint: year >= 2025 ? "latest" : "", languageHint: key });
   return yearSongs;
 };
 
-export const getFreeMusic = (limit = 30) => getProviderTracks({
+export const getFreeMusic = (limit = 200, page = 0) => getProviderTracks({
   limit,
+  page,
 });
 
-export const searchSongs = (query, page = 0, limit = 20) => {
-  const search = query.trim();
-  if (!search) return Promise.resolve({ tracks: [], albums: [], musicians: [] });
-  return Promise.all([
-    getProviderTracks({ query: search, limit, page }),
-    getJamendoAlbums({ query: search, limit: 12 }),
-    searchMusicians(search, 12),
-  ]).then(([tracks, jamendoAlbums, musicians]) => ({
-    tracks,
-    albums: combineById([jamendoAlbums], 12),
-    musicians,
-  }));
+export const searchDeepSongs = async ({
+  query = "",
+  era = "all",
+  page = 0,
+  limit = 300,
+  onBatch,
+} = {}) => {
+  const search = String(query || "").trim();
+  const eraKey = String(era || "all").toLowerCase();
+
+  if (!search) {
+    const deep = await fetchDeepSongPool({
+      language: "all",
+      page,
+      era: eraKey,
+      limit,
+      onBatch: (tracks) => onBatch?.({ tracks, albums: [], musicians: [] }),
+    });
+    return { tracks: deep.tracks, albums: [], musicians: [] };
+  }
+
+  const eraSuffix = eraKey === "classics"
+    ? "classic"
+    : eraKey === "2010s"
+      ? "2010s"
+      : eraKey === "instrumental"
+        ? "instrumental remix"
+        : "";
+  const effectiveQuery = eraSuffix && !search.toLowerCase().includes(eraSuffix)
+    ? `${search} ${eraSuffix}`
+    : search;
+
+  const datebetween = eraKey === "latest"
+    ? "2025-01-01_2026-12-31"
+    : eraKey === "2010s"
+      ? "2010-01-01_2019-12-31"
+      : eraKey === "classics"
+        ? "1990-01-01_2009-12-31"
+        : "";
+  const matchedStyleTags = styleTags.filter((tag) => search.toLowerCase().includes(tag));
+  const fuzzytags = eraKey === "instrumental"
+    ? [...new Set([...matchedStyleTags, "instrumental", "remix", "lofi"])]
+    : matchedStyleTags;
+
+  let streamedTracks = [];
+  let streamedAlbums = [];
+  let streamedMusicians = [];
+
+  const emitProgress = () => {
+    onBatch?.({
+      tracks: dedupeTracks(streamedTracks).slice(0, limit),
+      albums: combineById([streamedAlbums], 24),
+      musicians: combineById([streamedMusicians], 24),
+    });
+  };
+
+  const trackPromises = [
+    getAudiusTracks({
+      endpoint: "/v1/tracks/search",
+      query: effectiveQuery,
+      sortMethod: eraKey === "latest" ? "recent" : "",
+      limit: 100,
+      page,
+    }).then((tracks) => {
+      const tagged = tracks.map((track) => ({ ...track, eraTags: classifyTrackEras(track, eraKey) }));
+      upsertCatalogTracks(tagged, { eraHint: eraKey });
+      streamedTracks = dedupeTracks([...streamedTracks, ...tagged]);
+      emitProgress();
+      return tagged;
+    }),
+    getJamendoTracks({
+      search,
+      fuzzytags,
+      order: eraKey === "latest" ? "releasedate_desc" : "popularity_total",
+      datebetween,
+      type: "single albumtrack",
+      limit: 200,
+      page,
+    }).then((tracks) => {
+      const tagged = tracks.map((track) => ({ ...track, eraTags: classifyTrackEras(track, eraKey) }));
+      upsertCatalogTracks(tagged, { eraHint: eraKey });
+      streamedTracks = dedupeTracks([...streamedTracks, ...tagged]);
+      emitProgress();
+      return tagged;
+    }),
+    getArchiveTracks({
+      query: `${effectiveQuery} AND mediatype:(audio) AND format:(MP3)`,
+      limit: 28,
+      page,
+      newest: eraKey === "latest",
+      sortBy: eraKey === "latest" ? "publicdate" : "downloads",
+    }).then((tracks) => {
+      const tagged = tracks.map((track) => ({ ...track, eraTags: classifyTrackEras(track, eraKey) }));
+      upsertCatalogTracks(tagged, { eraHint: eraKey });
+      streamedTracks = dedupeTracks([...streamedTracks, ...tagged]);
+      emitProgress();
+      return tagged;
+    }),
+  ];
+
+  const metaPromises = page === 0
+    ? [
+      Promise.all([
+        getJamendoAlbums({ query: search, limit: 20 }),
+        getAudiusAlbums({ query: search, limit: 20 }),
+      ]).then((collections) => {
+        streamedAlbums = combineById(collections, 24);
+        emitProgress();
+        return streamedAlbums;
+      }),
+      searchMusicians(search, 12).then((musicians) => {
+        streamedMusicians = musicians;
+        emitProgress();
+        return musicians;
+      }),
+    ]
+    : [];
+
+  await Promise.allSettled([...trackPromises, ...metaPromises]);
+
+  return {
+    tracks: dedupeTracks(streamedTracks).slice(0, limit),
+    albums: streamedAlbums,
+    musicians: streamedMusicians,
+  };
 };
 
-export const getTrending = (language = "hindi") => getLanguageTracks(language, { limit: 20 });
+export const searchSongs = (query, page = 0, limit = 200) => {
+  const search = String(query || "").trim();
+  if (!search) return Promise.resolve({ tracks: [], albums: [], musicians: [] });
+  return searchDeepSongs({ query: search, page, limit });
+};
 
-export const getNewReleases = (language = "hindi") => getLanguageTracks(language, { newest: true, limit: 20 });
+export const getTrending = (language = "hindi", { limit = 120, page = 0 } = {}) => (
+  getLanguageTracks(language, { limit, page })
+);
+
+export const getNewReleases = (language = "hindi", { limit = 120, page = 0 } = {}) => (
+  getLanguageTracks(language, { newest: true, limit, page })
+);
 
 export const getSongSuggestions = async (songId) => {
-  const songs = await getProviderTracks({ limit: 10 });
+  const songs = await getProviderTracks({ limit: 80 });
   return songs.filter((song) => song.id !== songId);
 };
 
@@ -1192,18 +1625,20 @@ const getTasteQueryTracks = async (queries, profile, limit) => {
   const requests = normalizedQueries.flatMap((query) => {
     const matchingTags = styleTags.filter((tag) => query.toLowerCase().includes(tag));
     return [
-      getAudiusTracks({ endpoint: "/v1/tracks/search", query, limit }),
-      getJamendoTracks({ search: query, language: jamendoLanguage, limit }),
+      getAudiusTracks({ endpoint: "/v1/tracks/search", query, limit: Math.max(limit, 50) }),
+      getJamendoTracks({ search: query, language: jamendoLanguage, limit: Math.max(limit, 100) }),
       ...(matchingTags.length
-        ? [getJamendoTracks({ fuzzytags: matchingTags, language: jamendoLanguage, limit })]
+        ? [getJamendoTracks({ fuzzytags: matchingTags, language: jamendoLanguage, limit: Math.max(limit, 100) })]
         : []),
     ];
   });
   const collections = await Promise.all(requests);
-  return filterFreshRecommendations(collections.flat(), profile, limit);
+  const allTracks = collections.flat();
+  upsertCatalogTracks(allTracks, { languageHint: language });
+  return filterFreshRecommendations(allTracks, profile, limit);
 };
 
-export const getMadeForYou = async (profile = {}, limit = 20) => {
+export const getMadeForYou = async (profile = {}, limit = 50) => {
   const mood = getTimeOfDayMood();
   const artists = getProfileNames(profile.topArtists, 2);
   const genres = getProfileNames(profile.topGenres, 2);
@@ -1219,7 +1654,7 @@ export const getMadeForYou = async (profile = {}, limit = 20) => {
   return getTasteQueryTracks(queries, profile, limit);
 };
 
-export const getBecauseYouListened = async (profile = {}, limit = 20) => {
+export const getBecauseYouListened = async (profile = {}, limit = 50) => {
   const seed = profile.seedTrack;
   if (!seed) {
     const fallback = await getTrending(profile.dominantLanguage || "all");

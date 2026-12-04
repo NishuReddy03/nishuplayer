@@ -2,6 +2,15 @@
 import React from "react";
 import { buildTasteProfile, normalizeTastePreferences } from "./taste.js";
 import { pinTrackOffline } from "./utils/offlineCache.js";
+import {
+  dedupeTracks,
+  getCatalogPoolStats,
+  getCatalogPoolTracks,
+  initCatalogPool,
+  queryCatalogPool,
+  subscribeCatalogPool,
+  upsertCatalogTracks,
+} from "./utils/catalogPool.js";
 
 let trendingRequestId = 0;
 let newReleasesRequestId = 0;
@@ -11,6 +20,10 @@ let radioRefillPromise = null;
 let latestRequestId = 0;
 let albumsRequestId = 0;
 let musiciansRequestId = 0;
+let exploreRequestId = 0;
+let chartsRequestId = 0;
+const hydratedLanguages = new Set();
+const activeHydrations = new Map();
 
 const readStoredValue = (key, fallback) => {
   try {
@@ -107,6 +120,24 @@ export const musicStore = createStore((setState, getState) => {
     trendingSongs: [],
     newReleases: [],
     latestReleases: [],
+    latestPage: 0,
+    latestHasMore: true,
+    isLatestLoadingMore: false,
+    chartsSongs: [],
+    chartsPage: 0,
+    chartsHasMore: true,
+    isChartsLoading: false,
+    isChartsLoadingMore: false,
+    exploreTracks: [],
+    explorePage: 0,
+    exploreEra: "all",
+    exploreHasMore: true,
+    isExploreLoading: false,
+    isExploreLoadingMore: false,
+    catalogPoolTracks: [],
+    catalogPoolCount: 0,
+    catalogStats: { total: 0, latestCount: 0, classicCount: 0, decade2010sCount: 0, instrumentalCount: 0, sources: {} },
+    isPoolHydrating: false,
     featuredAlbums: [],
     featuredMusicians: [],
     madeForYouSongs: [],
@@ -223,7 +254,8 @@ export const musicStore = createStore((setState, getState) => {
         try {
           const { searchSongs } = await import("./api");
           const nextPage = station.page + 1;
-          const tracks = await searchSongs(station.query, nextPage);
+          const result = await searchSongs(station.query, nextPage);
+          const tracks = Array.isArray(result) ? result : (result?.tracks || []);
           if (!tracks.length) {
             setState((state) => state.radioStation?.id === station.id ? { radioStation: null } : state);
             return false;
@@ -468,21 +500,201 @@ export const musicStore = createStore((setState, getState) => {
       }
     },
 
-    fetchLatestReleases: async (filter = "All") => {
+    fetchLatestReleases: async (filter = "All", { page = 0, append = false } = {}) => {
       const requestId = ++latestRequestId;
-      setState({ isLatestReleasesLoading: true });
+      if (append) {
+        setState({ isLatestLoadingMore: true });
+      } else {
+        setState({ isLatestReleasesLoading: true, latestPage: 0, latestHasMore: true });
+      }
       try {
         const { getLatestReleases } = await import("./api");
-        const songs = await getLatestReleases({ filter });
+        const songs = await getLatestReleases({ filter, page, limit: 200 });
         if (requestId === latestRequestId) {
-          setState({ latestReleases: songs, isLatestReleasesLoading: false });
+          setState((state) => {
+            const combined = append
+              ? dedupeTracks([...state.latestReleases, ...songs])
+              : dedupeTracks(songs);
+            const addedCount = append ? Math.max(0, combined.length - state.latestReleases.length) : combined.length;
+            return {
+              latestReleases: combined,
+              latestPage: page,
+              latestHasMore: songs.length >= 20 && (append ? addedCount > 0 : true),
+              isLatestReleasesLoading: false,
+              isLatestLoadingMore: false,
+            };
+          });
         }
       } catch (error) {
         console.error("Fetch latest releases failed:", error);
         if (requestId === latestRequestId) {
-          setState({ latestReleases: [], isLatestReleasesLoading: false });
+          setState((state) => ({
+            latestReleases: append ? state.latestReleases : [],
+            isLatestReleasesLoading: false,
+            isLatestLoadingMore: false,
+          }));
         }
       }
+    },
+
+    loadMoreLatestReleases: async (filter = "All") => {
+      const state = getState();
+      if (state.isLatestLoadingMore || state.isLatestReleasesLoading || !state.latestHasMore) return;
+      await state.fetchLatestReleases(filter, { page: state.latestPage + 1, append: true });
+    },
+
+    fetchExploreTracks: async ({ language, era, page = 0, append = false } = {}) => {
+      const state = getState();
+      const targetLanguage = language ?? state.activeLanguage ?? "all";
+      const targetEra = era ?? state.exploreEra ?? "all";
+      const requestId = ++exploreRequestId;
+
+      if (append) {
+        setState({ isExploreLoadingMore: true });
+      } else {
+        const local = queryCatalogPool({ language: targetLanguage, era: targetEra, limit: 400 });
+        setState({
+          exploreEra: targetEra,
+          explorePage: 0,
+          exploreHasMore: true,
+          exploreTracks: local.tracks,
+          isExploreLoading: local.tracks.length === 0,
+        });
+      }
+
+      try {
+        const { fetchDeepSongPool } = await import("./api");
+        const result = await fetchDeepSongPool({
+          language: targetLanguage,
+          era: targetEra,
+          page,
+          limit: 400,
+          onBatch: !append
+            ? () => {
+              if (requestId !== exploreRequestId) return;
+              const liveLocal = queryCatalogPool({ language: targetLanguage, era: targetEra, limit: 600 });
+              if (liveLocal.tracks.length) {
+                setState({ exploreTracks: liveLocal.tracks, isExploreLoading: false });
+              }
+            }
+            : undefined,
+        });
+        if (requestId !== exploreRequestId) return;
+        setState((current) => {
+          const localNow = queryCatalogPool({ language: targetLanguage, era: targetEra, limit: 800 });
+          const merged = append
+            ? dedupeTracks([...current.exploreTracks, ...result.tracks])
+            : dedupeTracks([...result.tracks, ...localNow.tracks]);
+          const addedCount = append ? Math.max(0, merged.length - current.exploreTracks.length) : merged.length;
+          return {
+            exploreTracks: merged,
+            explorePage: page,
+            exploreHasMore: result.tracks.length > 0 && (!append || addedCount > 0 || page < 4),
+            isExploreLoading: false,
+            isExploreLoadingMore: false,
+          };
+        });
+      } catch (error) {
+        console.error("Fetch explore tracks failed:", error);
+        if (requestId === exploreRequestId) {
+          setState({ isExploreLoading: false, isExploreLoadingMore: false });
+        }
+      }
+    },
+
+    loadMoreExploreTracks: async () => {
+      const state = getState();
+      if (state.isExploreLoadingMore || state.isExploreLoading || !state.exploreHasMore) return;
+      await state.fetchExploreTracks({
+        language: state.activeLanguage,
+        era: state.exploreEra,
+        page: state.explorePage + 1,
+        append: true,
+      });
+    },
+
+    setExploreEra: (era) => {
+      const state = getState();
+      state.fetchExploreTracks({ language: state.activeLanguage, era, page: 0, append: false });
+    },
+
+    fetchTopCharts: async (language = "all", { page = 0, append = false } = {}) => {
+      const requestId = ++chartsRequestId;
+      if (append) {
+        setState({ isChartsLoadingMore: true });
+      } else {
+        setState({ isChartsLoading: true, chartsPage: 0, chartsHasMore: true });
+      }
+      try {
+        const { getTopCharts } = await import("./api");
+        const ranked = await getTopCharts(language, { page, limit: 100 });
+        if (requestId !== chartsRequestId) return;
+        setState((state) => {
+          const combined = append
+            ? dedupeTracks([...state.chartsSongs, ...ranked])
+            : dedupeTracks(ranked);
+          const reRanked = combined.map((song, idx) => ({
+            ...song,
+            rank: song.rank || idx + 1,
+            rankMovement: song.rankMovement || "NEW",
+          }));
+          const addedCount = append ? Math.max(0, reRanked.length - state.chartsSongs.length) : reRanked.length;
+          return {
+            chartsSongs: reRanked,
+            chartsPage: page,
+            chartsHasMore: ranked.length >= 15 && (!append || addedCount > 0),
+            isChartsLoading: false,
+            isChartsLoadingMore: false,
+          };
+        });
+      } catch (error) {
+        console.error("Fetch top charts failed:", error);
+        if (requestId === chartsRequestId) {
+          setState({ isChartsLoading: false, isChartsLoadingMore: false });
+        }
+      }
+    },
+
+    loadMoreTopCharts: async (language) => {
+      const state = getState();
+      const targetLang = language ?? state.activeLanguage ?? "all";
+      if (state.isChartsLoadingMore || state.isChartsLoading || !state.chartsHasMore) return;
+      await state.fetchTopCharts(targetLang, { page: state.chartsPage + 1, append: true });
+    },
+
+    startBackgroundPoolHydration: async (language = "all") => {
+      const langKey = String(language || "all").toLowerCase();
+      if (hydratedLanguages.has(langKey)) return;
+      if (activeHydrations.has(langKey)) return activeHydrations.get(langKey);
+
+      const job = (async () => {
+        setState({ isPoolHydrating: true });
+        try {
+          await initCatalogPool();
+          const { fetchDeepSongPool } = await import("./api");
+          await fetchDeepSongPool({ language: langKey, page: 0, era: "all", limit: 600 });
+          setState({
+            catalogPoolTracks: getCatalogPoolTracks(),
+            catalogPoolCount: getCatalogPoolStats().total,
+            catalogStats: getCatalogPoolStats(),
+          });
+          await fetchDeepSongPool({ language: langKey, page: 1, era: "all", limit: 600 });
+          hydratedLanguages.add(langKey);
+        } catch (error) {
+          console.warn("Background catalog hydration failed:", error);
+        } finally {
+          activeHydrations.delete(langKey);
+          setState({
+            isPoolHydrating: activeHydrations.size > 0,
+            catalogPoolTracks: getCatalogPoolTracks(),
+            catalogPoolCount: getCatalogPoolStats().total,
+            catalogStats: getCatalogPoolStats(),
+          });
+        }
+      })();
+
+      activeHydrations.set(langKey, job);
+      return job;
     },
 
     fetchFeaturedAlbums: async (filter = "All") => {
@@ -548,12 +760,15 @@ export const musicStore = createStore((setState, getState) => {
       }
     },
 
-    // Action: Fetch free music (Jamendo)
-    fetchFreeMusic: async () => {
+    // Action: Fetch free music (Jamendo + Deep Pool)
+    fetchFreeMusic: async (page = 0, append = false) => {
       try {
         const { getFreeMusic } = await import("./api");
-        const songs = await getFreeMusic();
-        setState({ freeMusicSongs: songs });
+        const songs = await getFreeMusic(200, page);
+        upsertCatalogTracks(songs);
+        setState((state) => ({
+          freeMusicSongs: append ? dedupeTracks([...state.freeMusicSongs, ...songs]) : songs,
+        }));
       } catch (error) {
         console.error("Fetch free music failed:", error);
       }
@@ -596,9 +811,16 @@ export const musicStore = createStore((setState, getState) => {
         tasteProfile,
         trendingSongs: [],
         newReleases: [],
+        latestPage: 0,
+        latestHasMore: true,
+        chartsPage: 0,
+        chartsHasMore: true,
+        explorePage: 0,
+        exploreHasMore: true,
         isTrendingLoading: activeNav === "home" || activeNav === "trending",
-        isNewReleasesLoading: activeNav === "new-releases",
+        isNewReleasesLoading: activeNav === "new-releases" || activeNav === "latest",
       }));
+      void getState().startBackgroundPoolHydration(lang);
     },
 
     startLanguageRemix: async (lang, tracks = []) => {
@@ -650,7 +872,7 @@ export const musicStore = createStore((setState, getState) => {
         const moreResults = await searchSongs(query, nextPage);
         if (moreResults.tracks.length > 0) {
           setState({
-            queue: [...state.queue, ...moreResults.tracks],
+            queue: dedupeTracks([...state.queue, ...moreResults.tracks]),
             searchPage: nextPage,
           });
         }
@@ -662,6 +884,24 @@ export const musicStore = createStore((setState, getState) => {
     // Action: Reset search page
     resetSearchPage: () => setState({ searchPage: 0 }),
   };
+});
+
+// Initialize persistent IndexedDB catalog pool and keep store synced
+initCatalogPool().then(() => {
+  const stats = getCatalogPoolStats();
+  musicStore.setState({
+    catalogPoolTracks: getCatalogPoolTracks(),
+    catalogPoolCount: stats.total,
+    catalogStats: stats,
+  });
+});
+
+subscribeCatalogPool((stats) => {
+  musicStore.setState({
+    catalogPoolTracks: getCatalogPoolTracks(),
+    catalogPoolCount: stats.total,
+    catalogStats: stats,
+  });
 });
 
 // Hook to use store
@@ -704,6 +944,13 @@ export const useMusicStoreWithActions = () => {
     fetchTrending: s.fetchTrending,
     fetchNewReleases: s.fetchNewReleases,
     fetchLatestReleases: s.fetchLatestReleases,
+    loadMoreLatestReleases: s.loadMoreLatestReleases,
+    fetchExploreTracks: s.fetchExploreTracks,
+    loadMoreExploreTracks: s.loadMoreExploreTracks,
+    setExploreEra: s.setExploreEra,
+    fetchTopCharts: s.fetchTopCharts,
+    loadMoreTopCharts: s.loadMoreTopCharts,
+    startBackgroundPoolHydration: s.startBackgroundPoolHydration,
     fetchFeaturedAlbums: s.fetchFeaturedAlbums,
     fetchFeaturedMusicians: s.fetchFeaturedMusicians,
     fetchPersonalizedFeeds: s.fetchPersonalizedFeeds,
