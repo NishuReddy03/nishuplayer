@@ -28,7 +28,7 @@ const SearchIcon = ({ size = 24 }) => (
   </svg>
 );
 
-const FILTERS = ["All", "English", "Hindi", "Telugu", "Tamil", "Punjabi", "Electronic", "Hip-Hop"];
+const FILTERS = ["All", "Hindi", "English", "Telugu", "Punjabi", "Tamil", "Electronic", "Hip-Hop"];
 
 const Topbar = ({
   theme,

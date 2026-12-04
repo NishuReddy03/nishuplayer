@@ -1,5 +1,9 @@
 import React from "react";
 import { musicStore } from "../store.js";
+import {
+  getOfflineAudioObjectUrl,
+  releaseOfflineAudioObjectUrl,
+} from "../utils/offlineCache.js";
 
 export const EQ_PRESETS = {
   Flat: [0, 0, 0, 0, 0],
@@ -45,6 +49,8 @@ export const useAudio = () => {
   const compressorNodeRef = React.useRef(null);
   const crossfadeTimerRef = React.useRef(null);
   const crossfadeRef = React.useRef(null);
+  const sourceRequestIdRef = React.useRef(0);
+  const offlineSourceUrlRef = React.useRef("");
   const [isAudioContextReady, setIsAudioContextReady] = React.useState(false);
   const [isMobileAudioBlocked, setIsMobileAudioBlocked] = React.useState(false);
   const [userInteracted, setUserInteracted] = React.useState(false);
@@ -284,13 +290,38 @@ export const useAudio = () => {
     }, 60);
   }, [setDeckLevel]);
 
-  const setAudioSource = React.useCallback((url) => {
+  const setAudioSource = React.useCallback(async (source) => {
     const audio = activeDeckRef.current || audioRef.current;
-    const nextUrl = secureUrl(url);
+    const song = typeof source === "string" ? { url: source } : source;
+    const nextUrl = secureUrl(song?.url);
     if (!audio || !nextUrl) return;
+    const requestId = ++sourceRequestIdRef.current;
+    let playbackUrl = nextUrl;
+    let offlineSourceUrl = "";
+
+    if (navigator.onLine === false && song?.id) {
+      try {
+        const cachedUrl = await getOfflineAudioObjectUrl(song.url, song.id);
+        if (cachedUrl) {
+          playbackUrl = cachedUrl;
+          offlineSourceUrl = song.url;
+        } else {
+          console.warn(`Track is not available offline: ${song.title || song.url}`);
+        }
+      } catch (error) {
+        console.warn("Could not resolve offline audio; using the network source:", error);
+      }
+    }
+
+    if (requestId !== sourceRequestIdRef.current) return;
+    if (offlineSourceUrlRef.current && offlineSourceUrlRef.current !== offlineSourceUrl) {
+      releaseOfflineAudioObjectUrl(offlineSourceUrlRef.current);
+    }
+    offlineSourceUrlRef.current = offlineSourceUrl;
+    if (audio.src === playbackUrl) return;
     if (audio.src === nextUrl) return;
     cancelCrossfade();
-    audio.src = nextUrl;
+    audio.src = playbackUrl;
     audio.load();
     connectAudioSources();
     preloadNext();
@@ -486,6 +517,10 @@ export const useAudio = () => {
       secondary.pause();
       primary.src = "";
       secondary.src = "";
+      if (offlineSourceUrlRef.current) {
+        releaseOfflineAudioObjectUrl(offlineSourceUrlRef.current);
+        offlineSourceUrlRef.current = "";
+      }
       audioContextRef.current?.close();
       audioContextRef.current = null;
       audioRef.current = null;

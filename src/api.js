@@ -5,8 +5,9 @@ const JAMENDO_CLIENT_ID = import.meta.env.VITE_JAMENDO_CLIENT_ID || "56d30c95";
 const AUDIUS_DISCOVERY_URL = "https://api.audius.co";
 const MUSICBRAINZ_BASE = "https://musicbrainz.org/ws/2";
 const AUDIUS_APP_NAME = "NishuPlayer";
-const AUDIUS_CONTENT_HOST = "https://v.monophonic.digital";
 const ARCHIVE_BASE = "https://archive.org";
+// Browsers control User-Agent; deployments needing this identity require a server-side proxy.
+const MUSICBRAINZ_USER_AGENT = "NishuPlayer/1.0.0 (https://github.com/NishuReddy03/nishuplayer)";
 const PLACEHOLDER_IMAGE = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1 1'%3E%3C/svg%3E";
 
 const padDatePart = (value) => String(value).padStart(2, "0");
@@ -42,9 +43,13 @@ const styleTags = [
   "pop", "relaxing", "rock", "sad", "sleep", "workout",
 ];
 
-const fetchJson = async (url, timeout = 10000) => {
+const fetchJson = async (url, timeout = 10000, options = {}) => {
   try {
-    const response = await fetch(url, { signal: AbortSignal.timeout(timeout), cache: "no-store" });
+    const response = await fetch(url, {
+      ...options,
+      signal: AbortSignal.timeout(timeout),
+      cache: "no-store",
+    });
     if (!response.ok) {
       console.warn(`Music API request failed (${response.status}): ${url}`);
       return null;
@@ -58,6 +63,9 @@ const fetchJson = async (url, timeout = 10000) => {
 
 const mapJamendoTrack = (track) => ({
   id: `jam-${track.id}`,
+  sourceId: String(track.id || ""),
+  albumId: track.album_id ? `jam-${track.album_id}` : "",
+  artistId: track.artist_id ? `jam-${track.artist_id}` : "",
   title: track.name || "Unknown Title",
   artist: track.artist_name || "Unknown Artist",
   album: track.album_name || "Single",
@@ -76,8 +84,7 @@ const mapJamendoTrack = (track) => ({
 const normalizeAudiusArtwork = (artwork) => {
   if (!artwork) return PLACEHOLDER_IMAGE;
   try {
-    const url = new URL(artwork);
-    return url.pathname.startsWith("/content/") ? `${AUDIUS_CONTENT_HOST}${url.pathname}` : artwork;
+    return new URL(artwork).href;
   } catch {
     return PLACEHOLDER_IMAGE;
   }
@@ -149,6 +156,7 @@ const getAudiusHost = () => {
 const mapAudiusTrack = (track, host) => {
   const trackId = track.id || track.track_id;
   const artwork = track.artwork?.["480x480"] || track.artwork?.["1000x1000"];
+  const albumId = track.album_backlink?.playlist_id || track.playlist_id;
   const params = new URLSearchParams({
     app_name: AUDIUS_APP_NAME,
     quality: "high",
@@ -156,6 +164,9 @@ const mapAudiusTrack = (track, host) => {
 
   return {
     id: `aud-${trackId}`,
+    sourceId: String(trackId || ""),
+    albumId: albumId ? `aud-${albumId}` : "",
+    artistId: track.user?.id ? `aud-${track.user.id}` : "",
     title: track.title || "Unknown Title",
     artist: track.user?.name || track.user?.handle || "Unknown Artist",
     album: track.album_backlink?.playlist_name || "Single",
@@ -195,6 +206,378 @@ const getAudiusTracks = async ({
     .filter((song) => song.url);
 };
 
+const mapJamendoAlbum = (album) => ({
+  id: `jam-${album.id}`,
+  sourceId: String(album.id || ""),
+  title: album.name || album.title || "Untitled album",
+  artist: album.artist_name || "Unknown Artist",
+  artistId: album.artist_id ? `jam-${album.artist_id}` : "",
+  image: album.image || album.album_image || PLACEHOLDER_IMAGE,
+  releaseDate: album.releasedate || album.date || "",
+  source: "Jamendo",
+});
+
+const mapAudiusAlbum = (album) => {
+  const id = album.id || album.playlist_id;
+  return {
+    id: `aud-${id}`,
+    sourceId: String(id || ""),
+    title: album.playlist_name || album.name || album.title || "Untitled album",
+    artist: album.user?.name || album.user?.handle || "Unknown Artist",
+    artistId: album.user?.id ? `aud-${album.user.id}` : "",
+    image: normalizeAudiusArtwork(album.artwork?.["480x480"] || album.artwork?.["1000x1000"]),
+    releaseDate: album.created_at || album.updated_at || "",
+    source: "Audius",
+  };
+};
+
+const getJamendoAlbums = async ({ order = "releasedate_desc", limit = 20, query = "" } = {}) => {
+  const params = new URLSearchParams({
+    client_id: JAMENDO_CLIENT_ID,
+    format: "json",
+    order,
+    imagesize: "500",
+    limit: String(limit),
+  });
+  if (query) params.set("search", query);
+  const data = await fetchJson(`${JAMENDO_BASE}/albums/?${params}`);
+  if (data?.headers?.status !== "success") return [];
+  return (data.results || []).map(mapJamendoAlbum);
+};
+
+const getAudiusAlbums = async ({ limit = 20, query = "" } = {}) => {
+  const host = await getAudiusHost();
+  if (!host) return [];
+  const params = new URLSearchParams({ app_name: AUDIUS_APP_NAME, limit: String(limit) });
+  if (query) params.set("query", query);
+  else params.set("type", "album");
+  const endpoint = query ? "/v1/playlists/search" : "/v1/playlists/trending";
+  const data = await fetchJson(`${host}${endpoint}?${params}`);
+  return (data?.data || []).map(mapAudiusAlbum);
+};
+
+const mapJamendoArtist = (artist) => {
+  const genres = artist.musicinfo?.tags?.genres;
+  return {
+    id: `jam-${artist.id}`,
+    sourceId: String(artist.id || ""),
+    name: artist.name || "Unknown Artist",
+    image: artist.image || artist.artist_image || PLACEHOLDER_IMAGE,
+    genre: (Array.isArray(genres) ? genres[0] : genres) || "Independent",
+    source: "Jamendo",
+    verified: Boolean(artist.verified),
+  };
+};
+
+const mapAudiusArtist = (artist) => ({
+  id: `aud-${artist.id}`,
+  sourceId: String(artist.id || ""),
+  name: artist.name || artist.handle || "Unknown Artist",
+  image: normalizeAudiusArtwork(artist.profile_picture?.["480x480"] || artist.profile_picture?.["150x150"]),
+  genre: artist.track_count ? "Audius creator" : "Independent",
+  source: "Audius",
+  verified: Boolean(artist.is_verified),
+});
+
+const mapMusicBrainzArtist = (artist) => {
+  const bioTags = (artist.tags || artist.bioTags || [])
+    .slice()
+    .sort((left, right) => (right.count || 0) - (left.count || 0))
+    .map((tag) => typeof tag === "string" ? tag : tag.name)
+    .filter(Boolean);
+  return {
+    id: `mb-${artist.id}`,
+    sourceId: String(artist.id || ""),
+    name: artist.name || "Unknown Artist",
+    image: "",
+    genre: bioTags[0] || artist.type || artist.genre || "MusicBrainz artist",
+    bioTags,
+    area: artist.area?.name || artist["begin-area"]?.name || "",
+    disambiguation: artist.disambiguation || "",
+    artistType: artist.type || "",
+    source: "MusicBrainz",
+    verified: false,
+  };
+};
+
+let musicBrainzRequestQueue = Promise.resolve();
+let lastMusicBrainzRequestAt = 0;
+const fetchMusicBrainzJson = (url) => {
+  const request = musicBrainzRequestQueue.then(async () => {
+    const delay = Math.max(0, 1000 - (Date.now() - lastMusicBrainzRequestAt));
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+    lastMusicBrainzRequestAt = Date.now();
+    return fetchJson(url, 10000, { headers: { "User-Agent": MUSICBRAINZ_USER_AGENT } });
+  });
+  musicBrainzRequestQueue = request.then(() => undefined, () => undefined);
+  return request;
+};
+
+const getMusicBrainzArtists = async (query, limit = 12) => {
+  if (!query.trim()) return [];
+  const params = new URLSearchParams({
+    query,
+    fmt: "json",
+    limit: String(limit),
+  });
+  const data = await fetchMusicBrainzJson(`${MUSICBRAINZ_BASE}/artist/?${params}`);
+  return (data?.artists || []).map(mapMusicBrainzArtist);
+};
+
+const getMusicBrainzReleaseGroups = async (artistId) => {
+  const releaseGroups = [];
+  let offset = 0;
+  while (true) {
+    const params = new URLSearchParams({
+      artist: artistId,
+      fmt: "json",
+      limit: "100",
+      offset: String(offset),
+      type: "album|single",
+    });
+    const data = await fetchMusicBrainzJson(`${MUSICBRAINZ_BASE}/release-group/?${params}`);
+    const page = data?.["release-groups"] || [];
+    releaseGroups.push(...page);
+    const count = Number(data?.count);
+    if (!page.length || page.length < 100 || (count > 0 && offset + page.length >= count)) break;
+    offset += page.length;
+  }
+  return releaseGroups;
+};
+
+const getJamendoArtists = async ({ limit = 20, query = "" } = {}) => {
+  const params = new URLSearchParams({
+    client_id: JAMENDO_CLIENT_ID,
+    format: "json",
+    order: "popularity_week",
+    hasimage: "1",
+    limit: String(limit),
+  });
+  if (query) params.set("namesearch", query);
+  const data = await fetchJson(`${JAMENDO_BASE}/artists/?${params}`);
+  if (data?.headers?.status !== "success") return [];
+  return (data.results || []).map(mapJamendoArtist);
+};
+
+const getAudiusArtists = async ({ limit = 20, query = "" } = {}) => {
+  const host = await getAudiusHost();
+  if (!host) return [];
+  const params = new URLSearchParams({ app_name: AUDIUS_APP_NAME, limit: String(limit) });
+  if (query) params.set("query", query);
+  const endpoint = query ? "/v1/users/search" : "/v1/tracks/trending";
+  const data = await fetchJson(`${host}${endpoint}?${params}`);
+  const users = query
+    ? data?.data || []
+    : [...new Map((data?.data || []).map((track) => [track.user?.id, track.user]).filter(([id, user]) => id && user)).values()];
+  return users.map(mapAudiusArtist);
+};
+
+const combineById = (collections, limit = 24) => [...new Map(
+  collections.flat().filter((item) => item?.id).map((item) => [item.id, item]),
+).values()].slice(0, limit);
+
+const parseProviderId = (id = "") => {
+  const separator = String(id).indexOf("-");
+  return separator < 0
+    ? ["", ""]
+    : [String(id).slice(0, separator), String(id).slice(separator + 1)];
+};
+
+export const getLatestReleases = async ({ limit = 24, filter = "All" } = {}) => {
+  const releaseWindow = getRollingReleaseWindow();
+  const params = new URLSearchParams({
+    client_id: JAMENDO_CLIENT_ID,
+    format: "json",
+    order: "releasedate_desc",
+    datebetween: `${releaseWindow.start}_${releaseWindow.end}`,
+    audioformat: "mp32",
+    imagesize: "500",
+    limit: String(limit),
+  });
+  if (filter !== "All") {
+    if (filter === "English") params.set("lang", "en");
+    else params.set("search", filter);
+  }
+  const audiusQuery = filter === "All" ? "" : `${filter} music`;
+  const [jamendoData, audius] = await Promise.all([
+    fetchJson(`${JAMENDO_BASE}/tracks/?${params}`),
+    getAudiusTracks({
+      endpoint: audiusQuery ? "/v1/tracks/search" : "/v1/tracks/trending",
+      query: audiusQuery,
+      sortMethod: audiusQuery ? "recent" : "",
+      time: audiusQuery ? "" : "week",
+      limit,
+    }),
+  ]);
+  const jamendo = jamendoData?.headers?.status === "success"
+    ? (jamendoData.results || []).map(mapJamendoTrack).filter((song) => song.url)
+    : [];
+  return combineSongs([jamendo, audius], limit, "", true);
+};
+
+export const getFeaturedAlbums = async ({ top = false, limit = 20, filter = "All" } = {}) => {
+  const order = top ? "popularity_week" : "releasedate_desc";
+  const query = filter === "All" ? "" : filter;
+  const collections = await Promise.all([
+    getJamendoAlbums({ order, limit, query }),
+    getAudiusAlbums({ limit, query }),
+  ]);
+  return combineById(collections, limit);
+};
+
+export const getAlbumDetails = async (album) => {
+  const value = typeof album === "string" ? { id: album } : album || {};
+  const [source, sourceId] = parseProviderId(value.id || "");
+  if (!sourceId && value.title) {
+    const matches = await getJamendoAlbums({ query: value.title, limit: 10 });
+    const match = matches.find((candidate) => (
+      normalize(candidate.title) === normalize(value.title)
+      && (!value.artist || normalize(candidate.artist) === normalize(value.artist))
+    ));
+    if (match) return getAlbumDetails({ ...value, ...match });
+  }
+  let tracks = [];
+  if (source === "mb" && sourceId) {
+    const query = [value.artist, value.title].filter(Boolean).join(" ");
+    const matchingTracks = await getProviderTracks({ query, limit: 40 });
+    const normalizedArtist = normalize(value.artist || "");
+    tracks = matchingTracks.filter((track) => {
+      const normalizedTrackArtist = normalize(track.artist);
+      return normalizedTrackArtist && (
+        !normalizedArtist
+        || normalizedTrackArtist.includes(normalizedArtist)
+        || normalizedArtist.includes(normalizedTrackArtist)
+      );
+    });
+  } else if (source === "jam" && sourceId) {
+    const params = new URLSearchParams({
+      client_id: JAMENDO_CLIENT_ID,
+      format: "json",
+      album_id: sourceId,
+      audioformat: "mp32",
+      imagesize: "500",
+    });
+    const data = await fetchJson(`${JAMENDO_BASE}/tracks/?${params}`);
+    tracks = data?.headers?.status === "success"
+      ? (data.results || []).map(mapJamendoTrack).filter((song) => song.url)
+      : [];
+  } else if (source === "aud" && sourceId) {
+    const host = await getAudiusHost();
+    if (host) {
+      const params = new URLSearchParams({ app_name: AUDIUS_APP_NAME });
+      const data = await fetchJson(`${host}/v1/playlists/${encodeURIComponent(sourceId)}/tracks?${params}`);
+      tracks = (data?.data || []).map((track) => mapAudiusTrack(track, host)).filter((song) => song.url);
+    }
+  }
+  return { ...value, tracks };
+};
+
+export const getFeaturedMusicians = async ({ limit = 20, filter = "All" } = {}) => combineById(
+  await Promise.all([
+    getJamendoArtists({ limit, query: filter === "All" ? "" : filter }),
+    getAudiusArtists({ limit, query: filter === "All" ? "" : filter }),
+  ]),
+  limit,
+);
+
+export const searchMusicians = async (query, limit = 12) => {
+  const search = String(query || "").trim();
+  if (!search) return [];
+  return combineById(await Promise.all([
+    getMusicBrainzArtists(search, limit),
+    getJamendoArtists({ limit, query: search }),
+    getAudiusArtists({ limit, query: search }),
+  ]), limit * 3);
+};
+
+export const getMusicianProfile = async (musician) => {
+  const value = typeof musician === "string" ? { id: musician, name: musician } : musician || {};
+  const [source, sourceId] = parseProviderId(value.id || "");
+  if (source === "mb" && sourceId) {
+    const artistUrl = `${MUSICBRAINZ_BASE}/artist/${encodeURIComponent(sourceId)}?${new URLSearchParams({
+      inc: "tags",
+      fmt: "json",
+    })}`;
+    const [artistData, releaseGroupsData, matchedTracks, jamendoArtists, audiusArtists] = await Promise.all([
+      fetchMusicBrainzJson(artistUrl),
+      getMusicBrainzReleaseGroups(sourceId),
+      getProviderTracks({ query: value.name || "", limit: 40 }),
+      getJamendoArtists({ query: value.name || "", limit: 10 }),
+      getAudiusArtists({ query: value.name || "", limit: 10 }),
+    ]);
+    const artist = artistData?.id ? artistData : value;
+    const profile = mapMusicBrainzArtist(artist);
+    const providerArtist = [...jamendoArtists, ...audiusArtists].find((candidate) => (
+      normalize(candidate.name) === normalize(profile.name)
+    ));
+    if (providerArtist?.image) profile.image = providerArtist.image;
+    const normalizedArtist = normalize(profile.name);
+    const tracks = matchedTracks.filter((track) => {
+      const normalizedTrackArtist = normalize(track.artist);
+      return normalizedTrackArtist && (
+        normalizedTrackArtist.includes(normalizedArtist)
+        || normalizedArtist.includes(normalizedTrackArtist)
+      );
+    });
+    const albums = releaseGroupsData
+      .map((releaseGroup) => ({
+        id: `mb-${releaseGroup.id}`,
+        sourceId: String(releaseGroup.id || ""),
+        title: releaseGroup.title || "Untitled release",
+        artist: profile.name,
+        artistId: profile.id,
+        image: `https://coverartarchive.org/release-group/${encodeURIComponent(releaseGroup.id)}/front-500`,
+        releaseDate: releaseGroup["first-release-date"] || "",
+        releaseType: releaseGroup["primary-type"] || "Release",
+        source: "MusicBrainz",
+      }));
+    return {
+      ...value,
+      ...profile,
+      verified: false,
+      tracks,
+      albums,
+    };
+  }
+  if (source === "jam" && sourceId) {
+    const albumsParams = new URLSearchParams({
+      client_id: JAMENDO_CLIENT_ID,
+      format: "json",
+      id: sourceId,
+      imagesize: "500",
+    });
+    const tracksParams = new URLSearchParams({
+      client_id: JAMENDO_CLIENT_ID,
+      format: "json",
+      id: sourceId,
+      audioformat: "mp32",
+      imagesize: "500",
+    });
+    const [albumsData, tracksData] = await Promise.all([
+      fetchJson(`${JAMENDO_BASE}/artists/albums/?${albumsParams}`),
+      fetchJson(`${JAMENDO_BASE}/artists/tracks/?${tracksParams}`),
+    ]);
+    return {
+      ...value,
+      albums: (albumsData?.results || []).map(mapJamendoAlbum),
+      tracks: (tracksData?.headers?.status === "success" ? tracksData.results || [] : [])
+        .map(mapJamendoTrack).filter((song) => song.url),
+    };
+  }
+  if (source === "aud" && sourceId) {
+    const host = await getAudiusHost();
+    if (host) {
+      const params = new URLSearchParams({ app_name: AUDIUS_APP_NAME });
+      const data = await fetchJson(`${host}/v1/users/${encodeURIComponent(sourceId)}/tracks?${params}`);
+      const tracks = (data?.data || []).map((track) => mapAudiusTrack(track, host)).filter((song) => song.url);
+      return { ...value, tracks, albums: [] };
+    }
+  }
+  const matchingArtists = await getAudiusArtists({ limit: 10, query: value.name || "" });
+  const match = matchingArtists[0];
+  return match ? getMusicianProfile(match) : { ...value, albums: [], tracks: [] };
+};
+
 const isPublicDomain = (metadata) => {
   const license = [metadata.licenseurl, metadata.rights]
     .flat()
@@ -229,7 +612,10 @@ const mapArchiveItem = (item, metadata, mp3) => {
 
 const getArchiveTracks = async ({ query, limit = 8, page = 0, newest = false } = {}) => {
   const params = new URLSearchParams();
-  params.set("q", query || "mediatype:(audio) AND format:(MP3)");
+  params.set(
+    "q",
+    query || "mediatype:(audio) AND format:(MP3) AND (licenseurl:(*publicdomain*) OR title:(live))",
+  );
   ["identifier", "title", "creator", "publicdate"].forEach((field) => params.append("fl[]", field));
   params.set("rows", String(Math.min(limit * 2, 20)));
   params.set("page", String(page + 1));
@@ -247,7 +633,12 @@ const getArchiveTracks = async ({ query, limit = 8, page = 0, newest = false } =
   return itemsWithMetadata.filter(Boolean).slice(0, limit);
 };
 
-const normalize = (value) => String(value || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+const normalize = (value) => String(value || "")
+  .normalize("NFKD")
+  .toLowerCase()
+  .replace(/\p{M}/gu, "")
+  .replace(/[^\p{L}\p{N}]+/gu, " ")
+  .trim();
 
 const relevanceScore = (song, language) => {
   const matches = languageQueries[language]?.matches || [];
@@ -430,7 +821,7 @@ const getProviderTracks = async ({ query = "", limit = 20, page = 0, newest = fa
       : getArchiveTracks({
         query: query
           ? `${query} AND mediatype:(audio) AND format:(MP3)`
-          : "subject:music AND mediatype:(audio) AND format:(MP3)",
+          : "mediatype:(audio) AND format:(MP3) AND (licenseurl:(*publicdomain*) OR title:(live))",
         limit: 8,
         page,
         newest,
@@ -447,7 +838,7 @@ const catalogLanguage = (language = "hindi") => {
   return key === "en" ? "english" : key;
 };
 
-const getMusicBrainzArtists = async (language) => {
+const getMusicBrainzArtistsByLanguage = async (language) => {
   if (language === "all") return [];
   const languageTag = languageQueries[language]?.search || language;
   const params = new URLSearchParams({
@@ -567,7 +958,7 @@ export const getArtistsByLanguage = async (language = "hindi") => {
   const key = catalogLanguage(language);
   const results = await Promise.allSettled([
     getLanguageTracks(key, { limit: 30 }),
-    getMusicBrainzArtists(key),
+    getMusicBrainzArtistsByLanguage(key),
     getAudiusUsersByLanguage(key),
     getJamendoArtistsByLanguage(key),
   ]);
@@ -683,8 +1074,17 @@ export const getFreeMusic = (limit = 30) => getProviderTracks({
 });
 
 export const searchSongs = (query, page = 0, limit = 20) => {
-  if (!query.trim()) return Promise.resolve([]);
-  return getProviderTracks({ query: query.trim(), limit, page });
+  const search = query.trim();
+  if (!search) return Promise.resolve({ tracks: [], albums: [], musicians: [] });
+  return Promise.all([
+    getProviderTracks({ query: search, limit, page }),
+    getJamendoAlbums({ query: search, limit: 12 }),
+    searchMusicians(search, 12),
+  ]).then(([tracks, jamendoAlbums, musicians]) => ({
+    tracks,
+    albums: combineById([jamendoAlbums], 12),
+    musicians,
+  }));
 };
 
 export const getTrending = (language = "hindi") => getLanguageTracks(language, { limit: 20 });

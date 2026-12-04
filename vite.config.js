@@ -12,6 +12,41 @@ export default defineConfig({
       registerType: 'autoUpdate',
       manifest: false,
       includeAssets: false,
+      workbox: {
+        navigateFallback: 'index.html',
+        runtimeCaching: [
+          {
+            urlPattern: /^https:\/\/[^/]+\/v1\/tracks\/[^/]+\/stream(?:\?.*)?$/i,
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'nishu-offline-audio-v1',
+              cacheableResponse: { statuses: [200] },
+              expiration: { maxEntries: 120, maxAgeSeconds: 60 * 60 * 24 * 30 },
+              rangeRequests: true,
+            },
+          },
+          {
+            urlPattern: /^https:\/\/[^/]*storage\.jamendo\.com\/.*$/i,
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'nishu-offline-audio-v1',
+              cacheableResponse: { statuses: [200] },
+              expiration: { maxEntries: 120, maxAgeSeconds: 60 * 60 * 24 * 30 },
+              rangeRequests: true,
+            },
+          },
+          {
+            urlPattern: /^https:\/\/archive\.org\/download\/.+\.(?:mp3|flac|wav|m4a)(?:\?.*)?$/i,
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'nishu-offline-audio-v1',
+              cacheableResponse: { statuses: [200] },
+              expiration: { maxEntries: 120, maxAgeSeconds: 60 * 60 * 24 * 30 },
+              rangeRequests: true,
+            },
+          },
+        ],
+      },
     }),
   ],
   server: {

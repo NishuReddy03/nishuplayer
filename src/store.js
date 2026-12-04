@@ -1,12 +1,16 @@
 // Music Player Store with Zustand-like pattern
 import React from "react";
 import { buildTasteProfile, normalizeTastePreferences } from "./taste.js";
+import { pinTrackOffline } from "./utils/offlineCache.js";
 
 let trendingRequestId = 0;
 let newReleasesRequestId = 0;
 let personalizedRequestId = 0;
 let languageRemixRequestId = 0;
 let radioRefillPromise = null;
+let latestRequestId = 0;
+let albumsRequestId = 0;
+let musiciansRequestId = 0;
 
 const readStoredValue = (key, fallback) => {
   try {
@@ -102,10 +106,16 @@ export const musicStore = createStore((setState, getState) => {
     tasteProfile,
     trendingSongs: [],
     newReleases: [],
+    latestReleases: [],
+    featuredAlbums: [],
+    featuredMusicians: [],
     madeForYouSongs: [],
     becauseYouListenedSongs: [],
     isTrendingLoading: false,
     isNewReleasesLoading: false,
+    isLatestReleasesLoading: false,
+    isAlbumsLoading: false,
+    isMusiciansLoading: false,
     isMadeForYouLoading: false,
     isBecauseYouListenedLoading: false,
     languageRefreshKey: 0,
@@ -247,7 +257,11 @@ export const musicStore = createStore((setState, getState) => {
       const state = getState();
       const { queue, currentSong, isShuffle, isRepeat, autoplay, radioStation } = state;
 
-      if (!currentSong || queue.length === 0) return;
+      if (!currentSong) return;
+      if (queue.length === 0) {
+        setState({ isPlaying: false, progress: 0 });
+        return;
+      }
 
       if (isRepeat) {
         // Repeat current song
@@ -326,43 +340,18 @@ export const musicStore = createStore((setState, getState) => {
       return getState().playNext();
     },
 
-    // Action: Play local audio files selected by the user
-    playLocalFiles: (files) => {
-      const songs = Array.from(files || [])
-        .filter((file) => {
-          if (typeof File === "undefined" || !(file instanceof File)) return false;
-          const extension = file.name.split(".").pop()?.toLowerCase();
-          return ["flac", "wav", "mp3"].includes(extension)
-            || /audio\/(flac|wav|x-wav|mpeg)/i.test(file.type);
-        })
-        .map((file, index) => {
-          const extension = file.name.split(".").pop()?.toLowerCase();
-          const format = ({
-            flac: "FLAC",
-            wav: "WAV",
-            mp3: "MP3",
-          })[extension] || (/flac/i.test(file.type) ? "FLAC" : /wav/i.test(file.type) ? "WAV" : "MP3");
-          const title = file.name.replace(/\.[^.]+$/, "") || file.name;
-
-          return {
-            id: `local-${Date.now()}-${index}-${file.name}`,
-            local: true,
-            title,
-            artist: "Local audio",
-            album: "Local files",
-            duration: 0,
-            image: "https://via.placeholder.com/150",
-            url: URL.createObjectURL(file),
-            audioQuality: {
-              bitrate: 0,
-              format,
-              lossless: format === "FLAC" || format === "WAV",
-            },
-            language: "local",
-          };
-        });
-
-      if (songs.length > 0) getState().playSong(songs[0], songs);
+    skipFailedTrack: () => {
+      const state = getState();
+      const { queue, currentSong } = state;
+      if (!currentSong) return;
+      const currentIndex = queue.findIndex((song) => song.id === currentSong.id);
+      const nextSong = queue.slice(currentIndex + 1).find((song) => song.id !== currentSong.id)
+        || queue.find((song) => song.id !== currentSong.id);
+      if (nextSong) {
+        state.playSong(nextSong, queue);
+      } else {
+        setState({ isPlaying: false, progress: 0, isRepeat: false });
+      }
     },
 
     // Action: Play previous song
@@ -421,8 +410,10 @@ export const musicStore = createStore((setState, getState) => {
     // Action: Toggle favorite
     toggleFavorite: (song) => {
       if (!song) return;
+      let shouldAutoCache = false;
       setState((state) => {
         const isFavorite = state.favoriteSongs.some((s) => s.id === song.id);
+        shouldAutoCache = !isFavorite;
         const newFavorites = isFavorite
           ? state.favoriteSongs.filter((s) => s.id !== song.id)
           : [...state.favoriteSongs, song];
@@ -431,6 +422,11 @@ export const musicStore = createStore((setState, getState) => {
         const tasteProfile = persistTasteProfile({ ...state, favoriteSongs: newFavorites });
         return { favoriteSongs: newFavorites, tasteProfile };
       });
+      if (shouldAutoCache) {
+        pinTrackOffline(song).catch((error) => {
+          console.warn("Could not cache favorited track for offline listening:", error);
+        });
+      }
     },
 
     // Action: Toggle autoplay
@@ -469,6 +465,49 @@ export const musicStore = createStore((setState, getState) => {
         if (requestId === newReleasesRequestId) {
           setState({ newReleases: [], isNewReleasesLoading: false });
         }
+      }
+    },
+
+    fetchLatestReleases: async (filter = "All") => {
+      const requestId = ++latestRequestId;
+      setState({ isLatestReleasesLoading: true });
+      try {
+        const { getLatestReleases } = await import("./api");
+        const songs = await getLatestReleases({ filter });
+        if (requestId === latestRequestId) {
+          setState({ latestReleases: songs, isLatestReleasesLoading: false });
+        }
+      } catch (error) {
+        console.error("Fetch latest releases failed:", error);
+        if (requestId === latestRequestId) {
+          setState({ latestReleases: [], isLatestReleasesLoading: false });
+        }
+      }
+    },
+
+    fetchFeaturedAlbums: async (filter = "All") => {
+      const requestId = ++albumsRequestId;
+      setState({ isAlbumsLoading: true });
+      try {
+        const { getFeaturedAlbums } = await import("./api");
+        const albums = await getFeaturedAlbums({ filter });
+        if (requestId === albumsRequestId) setState({ featuredAlbums: albums, isAlbumsLoading: false });
+      } catch (error) {
+        console.error("Fetch featured albums failed:", error);
+        if (requestId === albumsRequestId) setState({ featuredAlbums: [], isAlbumsLoading: false });
+      }
+    },
+
+    fetchFeaturedMusicians: async (filter = "All") => {
+      const requestId = ++musiciansRequestId;
+      setState({ isMusiciansLoading: true });
+      try {
+        const { getFeaturedMusicians } = await import("./api");
+        const musicians = await getFeaturedMusicians({ filter });
+        if (requestId === musiciansRequestId) setState({ featuredMusicians: musicians, isMusiciansLoading: false });
+      } catch (error) {
+        console.error("Fetch featured musicians failed:", error);
+        if (requestId === musiciansRequestId) setState({ featuredMusicians: [], isMusiciansLoading: false });
       }
     },
 
@@ -608,10 +647,10 @@ export const musicStore = createStore((setState, getState) => {
       const nextPage = state.searchPage + 1;
       try {
         const { searchSongs } = await import("./api");
-        const moreSongs = await searchSongs(query, nextPage);
-        if (moreSongs.length > 0) {
+        const moreResults = await searchSongs(query, nextPage);
+        if (moreResults.tracks.length > 0) {
           setState({
-            queue: [...state.queue, ...moreSongs],
+            queue: [...state.queue, ...moreResults.tracks],
             searchPage: nextPage,
           });
         }
@@ -650,6 +689,7 @@ export const useMusicStoreWithActions = () => {
     reorderQueue: s.reorderQueue,
     playNext: s.playNext,
     skipTrack: s.skipTrack,
+    skipFailedTrack: s.skipFailedTrack,
     playPrevious: s.playPrevious,
     togglePlayPause: s.togglePlayPause,
     pausePlayback: s.pausePlayback,
@@ -663,6 +703,9 @@ export const useMusicStoreWithActions = () => {
     toggleFavorite: s.toggleFavorite,
     fetchTrending: s.fetchTrending,
     fetchNewReleases: s.fetchNewReleases,
+    fetchLatestReleases: s.fetchLatestReleases,
+    fetchFeaturedAlbums: s.fetchFeaturedAlbums,
+    fetchFeaturedMusicians: s.fetchFeaturedMusicians,
     fetchPersonalizedFeeds: s.fetchPersonalizedFeeds,
     fetchFreeMusic: s.fetchFreeMusic,
     setLanguage: s.setLanguage,
