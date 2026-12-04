@@ -6,8 +6,9 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "build:capacitor": "vite build --mode capacitor",
     "preview": "vite preview",
-    "app:sync": "npm run build && npx cap sync",
+    "app:sync": "npm run build:capacitor && npx cap sync",
     "lint": "eslint src"
   },
   "dependencies": {

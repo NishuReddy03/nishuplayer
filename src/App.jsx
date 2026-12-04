@@ -645,7 +645,12 @@ const App = () => {
   };
 
   const renderHomeFeed = () => {
-    const featuredSong = newReleases[0] || (isNewReleasesLoading ? null : trendingSongs[0]);
+    const spotlightTracks = latestReleases.length
+      ? latestReleases
+      : newReleases.length ? newReleases : trendingSongs;
+    const featuredSong = spotlightTracks[0];
+    const isSpotlightLoading = !spotlightTracks.length
+      && (isLatestReleasesLoading || isNewReleasesLoading || isTrendingLoading);
     const mood = getTimeOfDayMood();
     const seedLabel = tasteProfile.seedTrack?.artist || tasteProfile.seedTrack?.title;
     const languageLabel = activeLanguage === "all" ? "Global" : activeLanguage[0].toUpperCase() + activeLanguage.slice(1);
@@ -706,14 +711,14 @@ const App = () => {
         <section className="shelf-section spotlight-shelf" aria-label="Featured spotlight">
           <FeaturedSpotlight
             song={featuredSong}
-            loading={isNewReleasesLoading && !newReleases.length}
-            onPlay={(song) => playSong(song, newReleases)}
+            loading={isSpotlightLoading}
+            onPlay={(song) => playSong(song, spotlightTracks)}
             onOpenMusician={openMusician}
           />
         </section>
         <TrackCarousel
           title="Latest Releases"
-          subtitle="New releases from the last 30 days"
+          subtitle="New releases from across music providers"
           songs={latestReleases}
           loading={isLatestReleasesLoading}
           onPlay={(song) => playSong(song, latestReleases)}

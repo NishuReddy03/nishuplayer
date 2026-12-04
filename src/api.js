@@ -31,6 +31,7 @@ const isInReleaseWindow = (song, window) => {
 };
 
 const languageQueries = {
+  english: { search: "english", matches: ["english"] },
   hindi: { search: "hindi", matches: ["hindi", "bollywood", "hindustani"] },
   telugu: { search: "telugu", matches: ["telugu"] },
   punjabi: { search: "punjabi", matches: ["punjabi"] },
@@ -384,35 +385,101 @@ const parseProviderId = (id = "") => {
 };
 
 export const getLatestReleases = async ({ limit = 24, filter = "All" } = {}) => {
-  const releaseWindow = getRollingReleaseWindow();
-  const params = new URLSearchParams({
-    client_id: JAMENDO_CLIENT_ID,
-    format: "json",
-    order: "releasedate_desc",
-    datebetween: `${releaseWindow.start}_${releaseWindow.end}`,
-    audioformat: "mp32",
-    imagesize: "500",
-    limit: String(limit),
-  });
-  if (filter !== "All") {
-    if (filter === "English") params.set("lang", "en");
-    else params.set("search", filter);
-  }
-  const audiusQuery = filter === "All" ? "" : `${filter} music`;
-  const [jamendoData, audius] = await Promise.all([
-    fetchJson(`${JAMENDO_BASE}/tracks/?${params}`),
+  const selectedFilter = String(filter || "All").trim();
+  const language = selectedFilter.toLowerCase();
+  const isAll = language === "all";
+  const isEnglish = language === "english";
+  const targetCount = Math.min(20, limit);
+  const [weeklyAudius, latestJamendo] = await Promise.all([
     getAudiusTracks({
-      endpoint: audiusQuery ? "/v1/tracks/search" : "/v1/tracks/trending",
-      query: audiusQuery,
-      sortMethod: audiusQuery ? "recent" : "",
-      time: audiusQuery ? "" : "week",
-      limit,
+      endpoint: "/v1/tracks/trending",
+      time: "week",
+      limit: 25,
+    }),
+    getJamendoTracks({
+      search: isAll || isEnglish ? "" : selectedFilter,
+      fuzzytags: isAll || isEnglish ? [] : [selectedFilter],
+      language: isEnglish ? "en" : "",
+      order: "releasedate_desc",
+      type: "single albumtrack",
+      limit: 25,
     }),
   ]);
-  const jamendo = jamendoData?.headers?.status === "success"
-    ? (jamendoData.results || []).map(mapJamendoTrack).filter((song) => song.url)
-    : [];
-  return combineSongs([jamendo, audius], limit, "", true);
+  const matchesFilter = (song) => {
+    const terms = languageQueries[language]?.matches || [language.replace(/-/g, " ")];
+    const content = normalize([
+      song.title,
+      song.artist,
+      song.album,
+      song.tags,
+      song.language,
+    ].flat().join(" "));
+    const languageCode = normalize(song.language);
+    const languageCodes = {
+      english: ["en"],
+      hindi: ["hi"],
+      telugu: ["te"],
+      tamil: ["ta"],
+      punjabi: ["pa"],
+    };
+    return terms.some((term) => (` ${content} `).includes(` ${normalize(term)} `))
+      || (languageCodes[language] || []).includes(languageCode);
+  };
+  let songs = combineSongs([weeklyAudius, latestJamendo], limit, language, true);
+  if (!isAll) songs = songs.filter(matchesFilter);
+
+  if (!isAll && songs.length < 12) {
+    const searchTerm = selectedFilter;
+    const [audiusResults, jamendoSongs, archiveSongs] = await Promise.all([
+      Promise.all(["songs", "music"].map((term) => getAudiusTracks({
+        endpoint: "/v1/tracks/search",
+        query: `${searchTerm} ${term}`,
+        sortMethod: "recent",
+        limit: 25,
+      }))),
+      getJamendoTracks({
+        search: searchTerm,
+        language: isEnglish ? "en" : "",
+        order: "releasedate_desc",
+        type: "single albumtrack",
+        limit: 25,
+      }),
+      getArchiveTracks({
+        query: archiveLanguageQuery(searchTerm),
+        limit: 25,
+        newest: true,
+      }),
+    ]);
+    songs = combineSongs([songs, ...audiusResults, jamendoSongs, archiveSongs], limit, language, true);
+  }
+
+  if (songs.length < targetCount) {
+    const [globalAudius, globalJamendo, globalArchive] = await Promise.all([
+      getAudiusTracks({
+        endpoint: "/v1/tracks/trending",
+        time: "week",
+        limit: 25,
+      }),
+      getJamendoTracks({
+        order: "releasedate_desc",
+        type: "single albumtrack",
+        limit: 25,
+      }),
+      getArchiveTracks({
+        query: "mediatype:(audio) AND format:(MP3)",
+        limit: 25,
+        newest: true,
+      }),
+    ]);
+    songs = combineSongs(
+      [songs, globalAudius, globalJamendo, globalArchive],
+      limit,
+      language,
+      true,
+    );
+  }
+
+  return songs;
 };
 
 export const getFeaturedAlbums = async ({ top = false, limit = 20, filter = "All" } = {}) => {
