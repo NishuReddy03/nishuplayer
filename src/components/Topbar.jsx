@@ -37,7 +37,19 @@ const Topbar = ({
   setSearchQuery,
   activeFilter,
   onFilterChange,
+  onRemix,
 }) => {
+  const filterLanguages = {
+    All: "all",
+    English: "english",
+    Hindi: "hindi",
+    Telugu: "telugu",
+    Tamil: "tamil",
+    Punjabi: "punjabi",
+    Electronic: "electronic",
+    "Hip-Hop": "hip-hop",
+  };
+
   return (
     <div className="topbar">
       <div className="topbar-main">
@@ -74,15 +86,27 @@ const Topbar = ({
       </div>
       <div className="filter-chip-row" aria-label="Browse by language or mood">
         {FILTERS.map((filter) => (
-          <button
-            key={filter}
-            type="button"
-            className={`filter-chip ${activeFilter === filter ? "active" : ""}`}
-            onClick={() => onFilterChange(filter)}
-            aria-pressed={activeFilter === filter}
-          >
-            {filter}
-          </button>
+          <span className="filter-chip-group" key={filter}>
+            <button
+              type="button"
+              className={`filter-chip ${activeFilter === filter ? "active" : ""}`}
+              onClick={() => onFilterChange(filter)}
+              aria-pressed={activeFilter === filter}
+            >
+              {filter}
+            </button>
+            {onRemix && (
+              <button
+                type="button"
+                className="filter-remix-button"
+                onClick={() => onRemix(filterLanguages[filter] || "all")}
+                aria-label={`Non-Stop ${filter} Remix`}
+                title={`Play a non-stop ${filter} remix`}
+              >
+                ▶
+              </button>
+            )}
+          </span>
         ))}
       </div>
     </div>

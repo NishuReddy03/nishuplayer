@@ -5,6 +5,8 @@ import { buildTasteProfile, normalizeTastePreferences } from "./taste.js";
 let trendingRequestId = 0;
 let newReleasesRequestId = 0;
 let personalizedRequestId = 0;
+let languageRemixRequestId = 0;
+let radioRefillPromise = null;
 
 const readStoredValue = (key, fallback) => {
   try {
@@ -109,11 +111,16 @@ export const musicStore = createStore((setState, getState) => {
     languageRefreshKey: 0,
     freeMusicSongs: [],
     activeLanguage: "all",
+    languageStation: null,
+    isRemixMode: false,
+    radioStation: null,
+    remixOverlap: 10,
+    crossfadeStyle: "equal-power",
     searchPage: 0,
     playlists: [],
 
     // Action: Play a song
-    playSong: (song, queue = null) => {
+    playSong: (song, queue = null, initialProgress = 0) => {
       if (!song) return;
 
       setState((state) => {
@@ -140,7 +147,7 @@ export const musicStore = createStore((setState, getState) => {
           activeAudioQuality: song.audioQuality || null,
           queue: queue || state.queue,
           isPlaying: true,
-          progress: 0,
+          progress: Math.max(0, Math.min(1, Number(initialProgress) || 0)),
           history: newHistory,
           playCounts: nextPlayCounts,
           recentPlayIds: nextRecentPlayIds,
@@ -149,10 +156,96 @@ export const musicStore = createStore((setState, getState) => {
       });
     },
 
+    // Queue items are identified by their stable track IDs.
+    removeFromQueue: (songId) => setState((state) => ({
+      queue: state.queue.filter((song) => song.id !== songId || song.id === state.currentSong?.id),
+    })),
+
+    reorderQueue: (songId, beforeSongId) => setState((state) => {
+      const fromIndex = state.queue.findIndex((song) => song.id === songId);
+      const toIndex = state.queue.findIndex((song) => song.id === beforeSongId);
+      if (fromIndex < 0 || toIndex < 0 || fromIndex === toIndex) return state;
+      const queue = [...state.queue];
+      const [song] = queue.splice(fromIndex, 1);
+      queue.splice(toIndex, 0, song);
+      return { queue };
+    }),
+
+    setRemixMode: (isRemixMode) => {
+      if (!isRemixMode) languageRemixRequestId += 1;
+      setState({ isRemixMode: Boolean(isRemixMode) });
+    },
+
+    setRemixOverlap: (remixOverlap) => {
+      const overlap = Number(remixOverlap);
+      if ([6, 10, 14].includes(overlap)) setState({ remixOverlap: overlap });
+    },
+
+    setCrossfadeStyle: (crossfadeStyle) => {
+      if (["equal-power", "beat-drop"].includes(crossfadeStyle)) setState({ crossfadeStyle });
+    },
+
+    startRadioStation: (station, tracks = []) => {
+      if (!station?.query || !Array.isArray(tracks) || !tracks.length) return;
+      setState({
+        radioStation: {
+          id: station.id || station.query,
+          name: station.name || "Popular Radio",
+          query: station.query,
+          page: 0,
+          loading: false,
+        },
+        isRemixMode: false,
+        languageStation: null,
+      });
+      getState().playSong(tracks[0], tracks);
+    },
+
+    refillRadioQueue: () => {
+      const station = getState().radioStation;
+      if (!station) return Promise.resolve(false);
+      if (radioRefillPromise?.id === station.id) return radioRefillPromise.promise;
+
+      const promise = (async () => {
+        setState((state) => state.radioStation?.id === station.id
+          ? { radioStation: { ...state.radioStation, loading: true } }
+          : state);
+        try {
+          const { searchSongs } = await import("./api");
+          const nextPage = station.page + 1;
+          const tracks = await searchSongs(station.query, nextPage);
+          if (!tracks.length) {
+            setState((state) => state.radioStation?.id === station.id ? { radioStation: null } : state);
+            return false;
+          }
+          setState((state) => {
+            if (state.radioStation?.id !== station.id) return state;
+            const queuedIds = new Set(state.queue.map((song) => song.id));
+            const uniqueTracks = tracks.filter((song) => !queuedIds.has(song.id));
+            return {
+              queue: [...state.queue, ...uniqueTracks],
+              radioStation: { ...state.radioStation, page: nextPage, loading: false },
+            };
+          });
+          return true;
+        } catch (error) {
+          console.error("Could not refill radio station queue:", error);
+          setState((state) => state.radioStation?.id === station.id
+            ? { radioStation: { ...state.radioStation, loading: false } }
+            : state);
+          return false;
+        } finally {
+          if (radioRefillPromise?.id === station.id) radioRefillPromise = null;
+        }
+      })();
+      radioRefillPromise = { id: station.id, promise };
+      return promise;
+    },
+
     // Action: Play next song
     playNext: async () => {
       const state = getState();
-      const { queue, currentSong, isShuffle, isRepeat, autoplay } = state;
+      const { queue, currentSong, isShuffle, isRepeat, autoplay, radioStation } = state;
 
       if (!currentSong || queue.length === 0) return;
 
@@ -181,6 +274,19 @@ export const musicStore = createStore((setState, getState) => {
       if (nextSong) {
         // Use playSong to ensure it's added to history
         state.playSong(nextSong, queue);
+        if (radioStation && !isShuffle && currentIndex + 2 >= queue.length) {
+          getState().refillRadioQueue();
+        }
+      } else if (radioStation) {
+        await getState().refillRadioQueue();
+        const refreshed = getState();
+        const refreshedIndex = refreshed.queue.findIndex((song) => song.id === currentSong.id);
+        const refilledNextSong = refreshed.queue[refreshedIndex + 1];
+        if (refilledNextSong) {
+          refreshed.playSong(refilledNextSong, refreshed.queue);
+        } else {
+          setState({ isPlaying: false, progress: 0 });
+        }
       } else if (autoplay) {
         // Queue ended, try autoplay
         try {
@@ -418,6 +524,7 @@ export const musicStore = createStore((setState, getState) => {
     setLanguage: (lang, activeNav) => {
       trendingRequestId += 1;
       newReleasesRequestId += 1;
+      languageRemixRequestId += 1;
       const state = getState();
       const languageLabels = {
         english: "English",
@@ -442,6 +549,9 @@ export const musicStore = createStore((setState, getState) => {
       });
       setState((state) => ({
         activeLanguage: lang,
+        languageStation: null,
+        isRemixMode: false,
+        radioStation: null,
         languageRefreshKey: state.languageRefreshKey + 1,
         tastePreferences: nextTastePreferences,
         tasteProfile,
@@ -451,6 +561,33 @@ export const musicStore = createStore((setState, getState) => {
         isNewReleasesLoading: activeNav === "new-releases",
       }));
     },
+
+    startLanguageRemix: async (lang, tracks = []) => {
+      const language = String(lang || "all").toLowerCase();
+      getState().setLanguage(language, "home");
+      const requestId = ++languageRemixRequestId;
+      const suppliedTracks = Array.isArray(tracks) ? tracks : [];
+      setState({
+        isRemixMode: true,
+        radioStation: null,
+        languageStation: { language, songs: suppliedTracks, startedAt: Date.now() },
+      });
+      try {
+        let songs = suppliedTracks;
+        if (!songs.length) {
+          const { getTrending } = await import("./api");
+          songs = await getTrending(language);
+        }
+        if (requestId !== languageRemixRequestId) return;
+        setState({ languageStation: { language, songs: songs || [], startedAt: Date.now() } });
+        if (!songs?.length) return;
+        getState().playSong(songs[0], songs);
+      } catch (error) {
+        if (requestId === languageRemixRequestId) console.error("Could not start language remix:", error);
+      }
+    },
+
+    activateLanguageStation: (lang, tracks = []) => getState().startLanguageRemix(lang, tracks),
 
     // Action: Save local, privacy-first language and vibe choices
     setTastePreferences: (preferences) => {
@@ -509,6 +646,8 @@ export const useMusicStoreWithActions = () => {
   const actions = useMusicStore((s) => ({
     playSong: s.playSong,
     playLocalFiles: s.playLocalFiles,
+    removeFromQueue: s.removeFromQueue,
+    reorderQueue: s.reorderQueue,
     playNext: s.playNext,
     skipTrack: s.skipTrack,
     playPrevious: s.playPrevious,
@@ -527,6 +666,13 @@ export const useMusicStoreWithActions = () => {
     fetchPersonalizedFeeds: s.fetchPersonalizedFeeds,
     fetchFreeMusic: s.fetchFreeMusic,
     setLanguage: s.setLanguage,
+    startRadioStation: s.startRadioStation,
+    refillRadioQueue: s.refillRadioQueue,
+    activateLanguageStation: s.activateLanguageStation,
+    startLanguageRemix: s.startLanguageRemix,
+    setRemixMode: s.setRemixMode,
+    setRemixOverlap: s.setRemixOverlap,
+    setCrossfadeStyle: s.setCrossfadeStyle,
     setTastePreferences: s.setTastePreferences,
     loadMoreSearchResults: s.loadMoreSearchResults,
     resetSearchPage: s.resetSearchPage,

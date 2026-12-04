@@ -3,6 +3,7 @@ import { getTimeOfDayMood } from "./taste.js";
 const JAMENDO_BASE = "https://api.jamendo.com/v3.0";
 const JAMENDO_CLIENT_ID = import.meta.env.VITE_JAMENDO_CLIENT_ID || "56d30c95";
 const AUDIUS_DISCOVERY_URL = "https://api.audius.co";
+const MUSICBRAINZ_BASE = "https://musicbrainz.org/ws/2";
 const AUDIUS_APP_NAME = "NishuPlayer";
 const AUDIUS_CONTENT_HOST = "https://v.monophonic.digital";
 const ARCHIVE_BASE = "https://archive.org";
@@ -323,6 +324,27 @@ const getLanguageTracks = async (language, { newest = false, limit = 20, page = 
     return combineSongs(await Promise.all(weeklyRequests), limit);
   }
 
+  if (languageKey === "electronic" || languageKey === "hip-hop") {
+    const query = languageKey === "hip-hop" ? "hip hop" : languageKey;
+    return combineSongs(await Promise.all([
+      getAudiusTracks({
+        endpoint: "/v1/tracks/search",
+        query: `${query} music`,
+        sortMethod: audiusSortMethod,
+        limit,
+        page,
+      }),
+      getJamendoTracks({
+        search: query,
+        fuzzytags: [query],
+        order,
+        limit,
+        page,
+        ...releaseOptions,
+      }),
+    ]), limit);
+  }
+
   const requests = languageKey === "english"
     ? [
       getAudiusTracks({
@@ -418,6 +440,242 @@ const getProviderTracks = async ({ query = "", limit = 20, page = 0, newest = fa
   return newest
     ? songs.filter((song) => isInReleaseWindow(song, releaseWindow))
     : songs;
+};
+
+const catalogLanguage = (language = "hindi") => {
+  const key = String(language || "hindi").trim().toLowerCase();
+  return key === "en" ? "english" : key;
+};
+
+const getMusicBrainzArtists = async (language) => {
+  if (language === "all") return [];
+  const languageTag = languageQueries[language]?.search || language;
+  const params = new URLSearchParams({
+    query: language === "english" ? `tag:${languageTag}` : `area:India AND tag:${languageTag}`,
+    fmt: "json",
+    limit: "20",
+  });
+  const data = await fetchJson(`${MUSICBRAINZ_BASE}/artist/?${params}`, 7000);
+  return (data?.artists || []).map((artist) => ({
+    id: artist.id ? `mb-${artist.id}` : "",
+    name: artist.name || "",
+    image: PLACEHOLDER_IMAGE,
+    region: artist.area?.name || artist.begin_area?.name || "",
+  })).filter((artist) => artist.name);
+};
+
+const getAudiusUsersByLanguage = async (language) => {
+  if (language === "all") return [];
+  const host = await getAudiusHost();
+  if (!host) return [];
+
+  const query = languageQueries[language]?.search || language;
+  const params = new URLSearchParams({
+    app_name: AUDIUS_APP_NAME,
+    query,
+    limit: "20",
+  });
+  const data = await fetchJson(`${host}/v1/users/search?${params}`);
+  return (data?.data || []).map((user) => {
+    const artwork = user.profile_picture?.["480x480"] || user.profile_picture?.["150x150"];
+    return {
+      id: user.id ? `aud-user-${user.id}` : "",
+      name: user.name || user.handle || "",
+      image: normalizeAudiusArtwork(artwork),
+      region: user.location || "",
+    };
+  }).filter((artist) => artist.name);
+};
+
+const getJamendoArtistsByLanguage = async (language) => {
+  if (language === "all") return [];
+  const tag = languageQueries[language]?.search || language;
+  const params = new URLSearchParams({
+    client_id: JAMENDO_CLIENT_ID,
+    format: "json",
+    order: "popularity_total_desc",
+    limit: "20",
+    imagesize: "300",
+    tags: tag,
+  });
+  const data = await fetchJson(`${JAMENDO_BASE}/artists/musicinfo/?${params}`);
+  if (data?.headers?.status !== "success") {
+    if (data?.headers?.error_message) console.warn("Jamendo artist API:", data.headers.error_message);
+    return [];
+  }
+  return (data.results || []).map((artist) => ({
+    id: artist.id ? `jam-artist-${artist.id}` : "",
+    name: artist.name || "",
+    image: artist.image || PLACEHOLDER_IMAGE,
+    region: "",
+  })).filter((artist) => artist.name);
+};
+
+const fallbackArtists = {
+  hindi: ["Arijit Singh", "Shreya Ghoshal", "A. R. Rahman", "Sunidhi Chauhan"],
+  telugu: ["S. P. Balasubrahmanyam", "Sid Sriram", "Devi Sri Prasad", "M. M. Keeravani"],
+  punjabi: ["Diljit Dosanjh", "Sidhu Moose Wala", "Gurdas Maan", "Amrinder Gill"],
+  tamil: ["Anirudh Ravichander", "A. R. Rahman", "Ilaiyaraaja", "Sid Sriram"],
+  english: ["Taylor Swift", "The Weeknd", "Adele", "Ed Sheeran"],
+  all: ["A. R. Rahman", "Arijit Singh", "Taylor Swift", "The Weeknd"],
+};
+
+const radioStationCatalog = {
+  hindi: [
+    { id: "chill-indie", name: "Hindi Chill & Indie Radio", description: "Soft Hindi favorites and independent discoveries.", query: "hindi chill indie" },
+    { id: "melody-mass", name: "Hindi Melody & Mass Radio", description: "Bollywood melodies and high-energy crowd favorites.", query: "hindi bollywood melody dance" },
+    { id: "late-night", name: "Late Night Lo-Fi Radio", description: "Laid-back Hindi and global lo-fi for the late hours.", query: "hindi lofi chill" },
+  ],
+  english: [
+    { id: "global-hits", name: "Global 320kbps Hit Radio", description: "Popular global tracks and new discoveries.", query: "english pop global hits" },
+    { id: "chill-indie", name: "English Chill & Indie Radio", description: "New indie finds and relaxed alternative sounds.", query: "english chill indie" },
+    { id: "late-night", name: "Late Night Lo-Fi Radio", description: "A mellow mix for winding down.", query: "english lofi chill" },
+  ],
+  telugu: [
+    { id: "melody-mass", name: "Telugu Melody & Mass Radio", description: "Telugu melodies alongside dance-floor favorites.", query: "telugu melody mass songs" },
+    { id: "hits", name: "Telugu Hits Radio", description: "Popular Telugu music and fresh releases.", query: "telugu hits music" },
+    { id: "late-night", name: "Telugu Late Night Lo-Fi", description: "Chill Telugu-inspired sounds for the night.", query: "telugu lofi chill" },
+  ],
+  tamil: [
+    { id: "beats", name: "Tamil Beats Radio", description: "Tamil hits, film melodies, and upbeat beats.", query: "tamil beats hits" },
+    { id: "melody", name: "Tamil Melody Radio", description: "A flowing selection of Tamil melodies.", query: "tamil melody songs" },
+    { id: "late-night", name: "Tamil Late Night Lo-Fi", description: "Mellow Tamil and lo-fi sounds.", query: "tamil lofi chill" },
+  ],
+  punjabi: [
+    { id: "bass", name: "Punjabi Bass Radio", description: "Punjabi bass, bhangra, and high-energy tracks.", query: "punjabi bass bhangra" },
+    { id: "hits", name: "Punjabi Hits Radio", description: "Popular Punjabi artists and new favorites.", query: "punjabi hits music" },
+    { id: "late-night", name: "Punjabi Late Night Lo-Fi", description: "Relaxed Punjabi and global lo-fi.", query: "punjabi lofi chill" },
+  ],
+  electronic: [
+    { id: "dance", name: "Electronic Dance Remix Radio", description: "Club-ready remixes and energetic electronic tracks.", query: "electronic dance remix" },
+    { id: "bass", name: "Electronic Bass Radio", description: "Deep bass and high-energy electronic sounds.", query: "electronic bass dance" },
+    { id: "late-night", name: "Electronic Late Night Lo-Fi", description: "Mellow electronic and lo-fi textures.", query: "electronic lofi chill" },
+  ],
+  "hip-hop": [
+    { id: "global-rap", name: "Global Hip-Hop Radio", description: "Hip-hop tracks and independent rap discoveries.", query: "hip-hop rap" },
+    { id: "chill-rap", name: "Chill Rap & Lo-Fi Radio", description: "Low-key rap and laid-back beats.", query: "hip-hop chill lofi" },
+    { id: "energy", name: "Hip-Hop Energy Radio", description: "Upbeat tracks to keep you moving.", query: "hip-hop upbeat" },
+  ],
+  all: [
+    { id: "global-hits", name: "Global 320kbps Hit Radio", description: "Popular global tracks and rising favorites.", query: "global pop hits" },
+    { id: "late-night", name: "Late Night Lo-Fi Radio", description: "Relaxed sounds for a quieter moment.", query: "lofi chill ambient" },
+    { id: "indie", name: "Global Indie Discovery", description: "Independent artists and fresh discoveries.", query: "indie alternative" },
+  ],
+};
+
+export const getArtistsByLanguage = async (language = "hindi") => {
+  const key = catalogLanguage(language);
+  const results = await Promise.allSettled([
+    getLanguageTracks(key, { limit: 30 }),
+    getMusicBrainzArtists(key),
+    getAudiusUsersByLanguage(key),
+    getJamendoArtistsByLanguage(key),
+  ]);
+  const [tracks = [], musicBrainzArtists = [], audiusArtists = [], jamendoArtists = []] = results
+    .map((result) => result.status === "fulfilled" ? result.value : []);
+  const imagesByName = new Map(
+    tracks
+      .filter((song) => song.artist && song.image && song.image !== PLACEHOLDER_IMAGE)
+      .map((song) => [normalize(song.artist), song.image]),
+  );
+  const seen = new Set();
+  const artists = [...tracks.map((song) => ({
+    id: `artist-${normalize(song.artist).replace(/\s+/g, "-")}`,
+    name: song.artist,
+    image: song.image || PLACEHOLDER_IMAGE,
+    region: "",
+  })), ...audiusArtists, ...jamendoArtists, ...musicBrainzArtists].filter((artist) => {
+    const nameKey = normalize(artist.name);
+    if (!nameKey || seen.has(nameKey)) return false;
+    seen.add(nameKey);
+    return true;
+  }).map((artist) => ({
+    ...artist,
+    image: imagesByName.get(normalize(artist.name)) || artist.image || PLACEHOLDER_IMAGE,
+  }));
+  const fallback = fallbackArtists[key] || fallbackArtists.all;
+  return (artists.length ? artists : fallback.map((name, index) => ({
+    id: `artist-${key}-${index + 1}`,
+    name,
+    image: PLACEHOLDER_IMAGE,
+    region: "",
+  }))).slice(0, 20);
+};
+
+export const getTopCharts = async (language = "hindi") => {
+  const key = catalogLanguage(language);
+  let songs = await getLanguageTracks(key, { limit: 25 });
+
+  if (!songs.length && key === "all") songs = await getProviderTracks({ limit: 25 });
+
+  const storageKey = `nishu_charts_${key}`;
+  let previousRanks = {};
+  if (typeof localStorage !== "undefined") {
+    try {
+      const savedRanks = JSON.parse(localStorage.getItem(storageKey) || "{}");
+      previousRanks = savedRanks && typeof savedRanks === "object" && !Array.isArray(savedRanks)
+        ? savedRanks
+        : {};
+    } catch (error) {
+      console.warn("Could not read previous chart ranks:", error);
+    }
+  }
+  const currentRanks = {};
+  const rankedSongs = songs.slice(0, 25).map((song, index) => {
+    const rank = index + 1;
+    const oldRank = previousRanks[song.id];
+    currentRanks[song.id] = rank;
+    const rankMovement = oldRank === undefined
+      ? "NEW"
+      : oldRank > rank ? "▲" : oldRank < rank ? "▼" : "•";
+    return { ...song, rank, rankMovement };
+  });
+  if (typeof localStorage !== "undefined") {
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(currentRanks));
+    } catch (error) {
+      console.warn("Could not save chart ranks:", error);
+    }
+  }
+  return rankedSongs;
+};
+
+export const getLanguageRadioStations = (language = "hindi") => {
+  const key = catalogLanguage(language);
+  const catalog = radioStationCatalog[key] || radioStationCatalog.all;
+  const languageLabel = key === "all" ? "" : key;
+  return catalog.map((station) => ({
+    ...station,
+    id: `${key}-${station.id}`,
+    language: key,
+    image: PLACEHOLDER_IMAGE,
+  }));
+};
+
+export const getBestOfYear = async (year = 2026, language = "hindi") => {
+  const key = catalogLanguage(language);
+  const yearStart = `${year}-01-01`;
+  const yearEnd = `${year}-12-31`;
+  const languageQuery = languageQueries[key]?.search || (key === "all" ? "" : key);
+  const [jamendo, audius] = await Promise.all([
+    getJamendoTracks({
+      search: key === "english" || key === "all" ? "" : languageQuery,
+      language: key === "english" ? "en" : "",
+      order: "popularity_total",
+      datebetween: `${yearStart}_${yearEnd}`,
+      type: "single albumtrack",
+      limit: 30,
+    }),
+    getAudiusTracks({
+      endpoint: "/v1/tracks/search",
+      query: [languageQuery, year, "music"].filter(Boolean).join(" "),
+      sortMethod: "recent",
+      limit: 30,
+    }),
+  ]);
+  const yearSongs = combineSongs([jamendo, audius], 20, key)
+    .filter((song) => String(song.releaseDate || "").slice(0, 4) === String(year));
+  return yearSongs;
 };
 
 export const getFreeMusic = (limit = 30) => getProviderTracks({

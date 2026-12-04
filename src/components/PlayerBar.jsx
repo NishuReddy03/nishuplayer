@@ -1,5 +1,13 @@
 import React from "react";
+import { createPortal } from "react-dom";
 import { useMusicStoreWithActions } from "../store";
+
+const FALLBACK_COVER = "data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 64 64%22%3E%3Crect width=%2264%22 height=%2264%22 fill=%22%231a2229%22/%3E%3Cpath d=%22M20 42V22l24 10-24 10%22 fill=%22%2358e3a4%22/%3E%3C/svg%3E";
+
+const handleCoverError = (event) => {
+  event.currentTarget.onerror = null;
+  event.currentTarget.src = FALLBACK_COVER;
+};
 
 // Icon components (inline SVGs)
 const PlayIcon = ({ size = 24 }) => (
@@ -57,6 +65,19 @@ const HeartIcon = ({ size = 24, filled = false }) => (
   </svg>
 );
 
+const RemixDeckIndicators = ({ progress, crossfadeProgress }) => (
+  <div className="remix-deck-indicators" role="group" aria-label="Dual deck progress">
+    <span>
+      <small>DECK A</small>
+      <i><b style={{ width: `${Math.min(1, Math.max(0, progress || 0)) * 100}%` }} /></i>
+    </span>
+    <span>
+      <small>DECK B</small>
+      <i><b style={{ width: `${Math.min(1, Math.max(0, crossfadeProgress || 0)) * 100}%` }} /></i>
+    </span>
+  </div>
+);
+
 const AutoplayIcon = ({ size = 24, active = false }) => (
   <svg width={size} height={size} viewBox="0 0 24 24" fill={active ? "currentColor" : "none"} stroke="currentColor" strokeWidth="2">
     <circle cx="12" cy="12" r="10" />
@@ -68,6 +89,7 @@ const PlayerBar = ({
   activeNav,
   onNavigate,
   analyserNode,
+  crossfadeProgress = 0,
   eqPreset,
   eqPresets = [],
   eqGains = [],
@@ -77,6 +99,8 @@ const PlayerBar = ({
 }) => {
   const localFilesInputRef = React.useRef(null);
   const sleepTimerRef = React.useRef(null);
+  const sleepFadeRef = React.useRef(null);
+  const sleepVolumeRef = React.useRef(1);
   const visualizerRef = React.useRef(null);
   const sheetVisualizerRef = React.useRef(null);
   const {
@@ -91,6 +115,11 @@ const PlayerBar = ({
     autoplay,
     favoriteSongs,
     activeAudioQuality,
+    isRemixMode,
+    remixOverlap,
+    crossfadeStyle,
+    activeLanguage,
+    languageStation,
     togglePlayPause,
     skipTrack,
     playPrevious,
@@ -105,23 +134,54 @@ const PlayerBar = ({
     setPlaybackRate,
     setProgress,
     seekTo,
+    setRemixMode,
+    setRemixOverlap,
+    setCrossfadeStyle,
+    startLanguageRemix,
+    removeFromQueue,
+    reorderQueue,
   } = useMusicStoreWithActions();
   const [sleepTimer, setSleepTimer] = React.useState("off");
   const [isEqOpen, setIsEqOpen] = React.useState(false);
   const [isNowPlayingOpen, setIsNowPlayingOpen] = React.useState(false);
   const [downloadError, setDownloadError] = React.useState("");
+  const [isLyricsOpen, setIsLyricsOpen] = React.useState(false);
+  const [lyrics, setLyrics] = React.useState([]);
+  const [lyricsStatus, setLyricsStatus] = React.useState("idle");
+  const [isDriveMode, setIsDriveMode] = React.useState(false);
+  const latestVolumeRef = React.useRef(volume);
+  const lyricLineRefs = React.useRef([]);
+
+  React.useEffect(() => {
+    latestVolumeRef.current = volume;
+  }, [volume]);
 
   React.useEffect(() => {
     window.clearTimeout(sleepTimerRef.current);
+    window.clearInterval(sleepFadeRef.current);
     if (sleepTimer === "off") return undefined;
 
     sleepTimerRef.current = window.setTimeout(() => {
-      pausePlayback();
-      setSleepTimer("off");
+      sleepVolumeRef.current = latestVolumeRef.current;
+      const fadeStartedAt = Date.now();
+      sleepFadeRef.current = window.setInterval(() => {
+        const progress = Math.min(1, (Date.now() - fadeStartedAt) / 10000);
+        setVolume(sleepVolumeRef.current * (1 - progress));
+        if (progress >= 1) {
+          window.clearInterval(sleepFadeRef.current);
+          sleepFadeRef.current = null;
+          pausePlayback();
+          setVolume(sleepVolumeRef.current);
+          setSleepTimer("off");
+        }
+      }, 100);
     }, Number(sleepTimer) * 60 * 1000);
 
-    return () => window.clearTimeout(sleepTimerRef.current);
-  }, [sleepTimer, pausePlayback]);
+    return () => {
+      window.clearTimeout(sleepTimerRef.current);
+      window.clearInterval(sleepFadeRef.current);
+    };
+  }, [sleepTimer, pausePlayback, setVolume]);
 
   React.useEffect(() => {
     if (!isNowPlayingOpen) return undefined;
@@ -179,6 +239,44 @@ const PlayerBar = ({
     return () => window.cancelAnimationFrame(animationFrame);
   }, [analyserNode, isPlaying, isNowPlayingOpen]);
 
+  React.useEffect(() => {
+    if (!isLyricsOpen || !currentSong) return undefined;
+    const controller = new AbortController();
+    const params = new URLSearchParams({
+      track_name: currentSong.title || "",
+      artist_name: currentSong.artist || "",
+    });
+    if (Number(currentSong.duration) > 0) params.set("duration", String(Math.round(currentSong.duration)));
+    setLyricsStatus("loading");
+    setLyrics([]);
+    fetch(`https://lrclib.net/api/get?${params}`, { signal: controller.signal })
+      .then((response) => {
+        if (!response.ok) throw new Error(`Lyrics lookup failed (${response.status})`);
+        return response.json();
+      })
+      .then((result) => {
+        const rawLines = result.syncedLyrics
+          ? result.syncedLyrics.split(/\r?\n/).flatMap((line) => {
+              const timestamps = [...line.matchAll(/\[(\d+):(\d+(?:\.\d+)?)\]/g)];
+              const text = line.replace(/\[\d+:\d+(?:\.\d+)?\]/g, "").trim();
+              return timestamps.map((match) => ({
+                time: Number(match[1]) * 60 + Number(match[2]),
+                text,
+              }));
+          })
+          : (result.plainLyrics || "").split(/\r?\n/).filter(Boolean).map((text) => ({ time: null, text }));
+        setLyrics(rawLines);
+        setLyricsStatus(rawLines.length ? "ready" : "empty");
+      })
+      .catch((error) => {
+        if (error.name !== "AbortError") {
+          console.warn("Lyrics lookup failed:", error);
+          setLyricsStatus("error");
+        }
+      });
+    return () => controller.abort();
+  }, [isLyricsOpen, currentSong]);
+
   const formatTime = (seconds) => {
     if (!seconds || isNaN(seconds)) return "0:00";
     const minutes = Math.floor(seconds / 60);
@@ -213,6 +311,29 @@ const PlayerBar = ({
   const sourceLabel = currentSong?.source
     || (currentSong?.local ? "Local" : currentSong?.id?.startsWith("jam-") ? "Jamendo" : "Open Music");
   const sourcePillLabel = `${qualityLabel}${currentSong?.royaltyFree ? " CC" : sourceLabel ? ` ${sourceLabel}` : ""}`;
+  const isLiveTrack = Boolean(currentSong?.isLive || currentSong?.live || currentSong?.streamType === "live");
+  const djLabel = currentSong?.djName || currentSong?.liveDj || currentSong?.dj || "Live DJ";
+  const lyricPosition = progress * (currentSong?.duration || 0);
+  const rawLiveProgress = Number(currentSong?.liveProgress);
+  const displayProgress = isLiveTrack && Number.isFinite(rawLiveProgress)
+    ? Math.max(0, Math.min(1, rawLiveProgress > 1 ? rawLiveProgress / 100 : rawLiveProgress))
+    : progress;
+  const activeLyricIndex = lyrics.reduce((activeIndex, line, index) => (
+    line.time != null && line.time <= lyricPosition ? index : activeIndex
+  ), -1);
+  const isRemixActive = Boolean(isRemixMode && currentSong);
+  const remixLanguageLabel = languageStation?.language === "all"
+    ? "Global"
+    : (languageStation?.language || activeLanguage || "all")[0].toUpperCase()
+      + (languageStation?.language || activeLanguage || "all").slice(1);
+
+  React.useEffect(() => {
+    if (activeLyricIndex < 0 || !isLyricsOpen) return;
+    lyricLineRefs.current[activeLyricIndex]?.scrollIntoView({
+      block: "center",
+      behavior: "smooth",
+    });
+  }, [activeLyricIndex, isLyricsOpen]);
 
   const handleDownload = async () => {
     if (!currentSong?.royaltyFree || !currentSong.url) return;
@@ -267,7 +388,7 @@ const PlayerBar = ({
               onClick={openNowPlayingSheet}
               aria-label="Open now playing"
             >
-              <img src={currentSong.image} alt="" className="album-art-placeholder" />
+              <img src={currentSong.image || FALLBACK_COVER} onError={handleCoverError} alt="" className="album-art-placeholder" />
             </button>
             <div className="song-info">
               <div className="song-title-row">
@@ -280,6 +401,20 @@ const PlayerBar = ({
                 </span>
               </div>
               <div className="song-artist text-ellipsis">{currentSong.artist}</div>
+              {isRemixActive && (
+                <span className="live-dj-badge remix-live-badge">
+                  ● LIVE DJ MIXING • {remixLanguageLabel} Non-Stop
+                </span>
+              )}
+              {isLiveTrack && !isRemixActive && (
+                <span
+                  className="quality-source-pill live-dj-badge"
+                  title={`Live broadcast${djLabel ? ` hosted by ${djLabel}` : ""}`}
+                  style={{ display: "inline-flex", marginTop: 4, color: "#e45252" }}
+                >
+                  ● ON AIR · {djLabel}
+                </span>
+              )}
             </div>
             <button
               className="heart-btn"
@@ -356,17 +491,62 @@ const PlayerBar = ({
           <span className="time-text">
             {currentSong ? formatTime(progress * currentSong.duration) : "0:00"}
           </span>
-          <div className="progress-bar" onClick={handleProgressClick}>
-            <div className="progress-fill" style={{ width: `${progress * 100}%` }} />
+          <div className={`progress-bar${isLiveTrack ? " live-progress-bar" : ""}`} onClick={handleProgressClick}>
+            <div className="progress-fill" style={{ width: `${displayProgress * 100}%` }} />
           </div>
           <span className="time-text">
             {currentSong ? formatTime(currentSong.duration) : "0:00"}
           </span>
         </div>
+        {isRemixActive && <RemixDeckIndicators progress={progress} crossfadeProgress={crossfadeProgress} />}
       </div>
 
       {/* Player Utils Section */}
       <div className="player-utils">
+        <div className="eq-container remix-settings">
+          <button
+            type="button"
+            className={`util-btn studio-tool-btn remix-toggle ${isRemixMode ? "active" : ""}`}
+            onClick={() => setRemixMode(!isRemixMode)}
+            aria-pressed={isRemixMode}
+            title="Toggle automatic remix crossfade"
+          >
+            Non-Stop Remix
+          </button>
+          {isRemixMode && (
+            <div className="eq-popover studio-eq-popover remix-settings-popover">
+              <label className="eq-preset-label">
+                Language station
+                <select
+                  value={String(activeLanguage || "all").toLowerCase()}
+                  onChange={(event) => startLanguageRemix(event.target.value)}
+                >
+                  {["all", "english", "hindi", "telugu", "punjabi", "tamil"].map((language) => (
+                    <option key={language} value={language}>{language === "all" ? "All languages" : language}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="eq-preset-label">
+                Overlap
+                <select value={remixOverlap} onChange={(event) => setRemixOverlap(event.target.value)}>
+                  {[6, 10, 14].map((seconds) => <option key={seconds} value={seconds}>{seconds} seconds</option>)}
+                </select>
+              </label>
+              <label className="eq-preset-label">
+                Crossfade
+                <select value={crossfadeStyle} onChange={(event) => setCrossfadeStyle(event.target.value)}>
+                  <option value="equal-power">Smooth equal-power</option>
+                  <option value="beat-drop">Beat-drop</option>
+                </select>
+              </label>
+              {languageStation && (
+                <span className="remix-station-status" role="status">
+                  {languageStation.language} station · {languageStation.songs.length} tracks
+                </span>
+              )}
+            </div>
+          )}
+        </div>
         <div className="eq-container">
           <button
             type="button"
@@ -406,6 +586,32 @@ const PlayerBar = ({
             </div>
           )}
         </div>
+        {currentSong && (
+          <>
+            <button
+              type="button"
+              className="studio-tool-btn player-lyrics-button"
+              onClick={() => {
+                setIsNowPlayingOpen(true);
+                setIsLyricsOpen(true);
+              }}
+              aria-label="Lyrics"
+            >
+              Lyrics
+            </button>
+            <button
+              type="button"
+              className={`studio-tool-btn drive-mode-toggle${isDriveMode ? " active" : ""}`}
+              onClick={() => {
+                setIsNowPlayingOpen(true);
+                setIsDriveMode((enabled) => !enabled);
+              }}
+              aria-pressed={isDriveMode}
+            >
+              {isDriveMode ? "Exit Drive" : "Drive Mode"}
+            </button>
+          </>
+        )}
         <label className="player-option">
           <span>Sleep</span>
           <select
@@ -492,17 +698,29 @@ const PlayerBar = ({
           </div>
         </div>
         {downloadError && <span className="download-error" role="status">{downloadError}</span>}
-        {isNowPlayingOpen && (currentSong || isEqOpen) && (
+        {isNowPlayingOpen && (currentSong || isEqOpen) && createPortal(
           <div
             className="now-playing-overlay"
             role="presentation"
             onClick={() => setIsNowPlayingOpen(false)}
+            style={isLyricsOpen || isDriveMode ? {
+              display: "flex",
+              position: "fixed",
+              inset: 0,
+              zIndex: 2000,
+              alignItems: "center",
+              justifyContent: "center",
+              background: "rgb(0 0 0 / 0.78)",
+              backdropFilter: "blur(18px)",
+            } : undefined}
           >
             <section
-              className="now-playing-sheet"
+              className={`now-playing-sheet${isDriveMode ? " drive-mode" : ""}`}
               role="dialog"
               aria-modal="true"
               aria-label="Now Playing"
+              data-drive-mode={isDriveMode ? "true" : "false"}
+              style={isDriveMode ? { paddingBottom: 36, maxHeight: "96vh" } : undefined}
               onClick={(event) => event.stopPropagation()}
             >
               <button
@@ -515,9 +733,9 @@ const PlayerBar = ({
               </button>
               {currentSong ? (
                 <>
-                  <img src={currentSong.image} alt="" className="sheet-backdrop-art" aria-hidden="true" />
+                  <img src={currentSong.image || FALLBACK_COVER} onError={handleCoverError} alt="" className="sheet-backdrop-art" aria-hidden="true" />
                   <p className="sheet-eyebrow">Now Playing</p>
-                  <img src={currentSong.image} alt="" className="sheet-album-art" />
+                  <img src={currentSong.image || FALLBACK_COVER} onError={handleCoverError} alt="" className="sheet-album-art" />
                   {isPlaying && (
                     <canvas
                       ref={sheetVisualizerRef}
@@ -529,6 +747,16 @@ const PlayerBar = ({
                     <div>
                       <h2>{currentSong.title}</h2>
                       <p>{currentSong.artist}</p>
+                      {isRemixActive && (
+                        <small className="live-dj-badge remix-live-badge">
+                          ● LIVE DJ MIXING • {remixLanguageLabel} Non-Stop
+                        </small>
+                      )}
+                      {isLiveTrack && !isRemixActive && (
+                        <small className="live-dj-badge" style={{ color: "#e45252", fontWeight: 700 }}>
+                          ● ON AIR · {djLabel}
+                        </small>
+                      )}
                     </div>
                     <span className="quality-source-pill">{sourcePillLabel}</span>
                     <button
@@ -541,21 +769,45 @@ const PlayerBar = ({
                     </button>
                   </div>
                   <div className="sheet-progress">
-                    <div className="progress-bar" onClick={handleProgressClick}>
-                      <div className="progress-fill" style={{ width: `${progress * 100}%` }} />
+                    <div className={`progress-bar${isLiveTrack ? " live-progress-bar" : ""}`} onClick={handleProgressClick}>
+                      <div className="progress-fill" style={{ width: `${displayProgress * 100}%` }} />
                     </div>
                     <div className="sheet-time-row">
                       <span>{formatTime(progress * currentSong.duration)}</span>
                       <span>{formatTime(currentSong.duration)}</span>
                     </div>
                   </div>
-                  <div className="sheet-controls">
-                    <button type="button" className="control-btn" onClick={playPrevious} aria-label="Previous track"><SkipPrevIcon /></button>
-                    <button type="button" className="play-pause-btn" onClick={togglePlayPause} aria-label={isPlaying ? "Pause" : "Play"}>
-                      {isPlaying ? <PauseIcon /> : <PlayIcon />}
-                    </button>
-                    <button type="button" className="control-btn" onClick={skipTrack} aria-label="Next track"><SkipNextIcon /></button>
-                  </div>
+                  {isRemixActive && (
+                    <RemixDeckIndicators progress={progress} crossfadeProgress={crossfadeProgress} />
+                  )}
+                      <div
+                        className={`sheet-controls${isDriveMode ? " drive-mode-controls" : ""}`}
+                        style={isDriveMode ? { justifyContent: "center", gap: 28, padding: "20px 0" } : undefined}
+                      >
+                        <button
+                          type="button"
+                          className="control-btn"
+                          onClick={playPrevious}
+                          aria-label="Previous track"
+                          style={isDriveMode ? { width: 64, height: 64 } : undefined}
+                        ><SkipPrevIcon size={isDriveMode ? 32 : 24} /></button>
+                        <button
+                          type="button"
+                          className="play-pause-btn"
+                          onClick={togglePlayPause}
+                          aria-label={isPlaying ? "Pause" : "Play"}
+                          style={isDriveMode ? { width: 82, height: 82 } : undefined}
+                        >
+                          {isPlaying ? <PauseIcon size={isDriveMode ? 36 : 24} /> : <PlayIcon size={isDriveMode ? 36 : 24} />}
+                        </button>
+                        <button
+                          type="button"
+                          className="control-btn"
+                          onClick={skipTrack}
+                          aria-label="Next track"
+                          style={isDriveMode ? { width: 64, height: 64 } : undefined}
+                        ><SkipNextIcon size={isDriveMode ? 32 : 24} /></button>
+                      </div>
                 </>
               ) : (
                 <>
@@ -567,6 +819,59 @@ const PlayerBar = ({
                 </>
               )}
               <div className="sheet-utilities">
+                <button
+                  type="button"
+                  className={`sheet-eq-toggle remix-sheet-toggle${isRemixMode ? " active" : ""}`}
+                  onClick={() => setRemixMode(!isRemixMode)}
+                  aria-pressed={isRemixMode}
+                >
+                  {isRemixMode ? "Non-Stop Remix: On" : "Non-Stop Remix"}
+                </button>
+                {isRemixMode && (
+                  <>
+                    <label className="sheet-select">
+                      Crossfade overlap
+                      <select
+                        value={remixOverlap}
+                        onChange={(event) => setRemixOverlap(event.target.value)}
+                        aria-label="Remix crossfade overlap"
+                      >
+                        {[6, 10, 14].map((seconds) => (
+                          <option key={seconds} value={seconds}>{seconds} seconds</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="sheet-select">
+                      Crossfade curve
+                      <select
+                        value={crossfadeStyle}
+                        onChange={(event) => setCrossfadeStyle(event.target.value)}
+                        aria-label="Remix crossfade curve"
+                      >
+                        <option value="equal-power">Smooth equal-power</option>
+                        <option value="beat-drop">Beat-drop</option>
+                      </select>
+                    </label>
+                  </>
+                )}
+                <button
+                  type="button"
+                  className="sheet-eq-toggle drive-mode-toggle"
+                  onClick={() => setIsDriveMode((enabled) => !enabled)}
+                  aria-pressed={isDriveMode}
+                >
+                  {isDriveMode ? "Exit Drive Mode" : "Drive Mode"}
+                </button>
+                {currentSong && (
+                  <button
+                    type="button"
+                    className="sheet-eq-toggle"
+                    onClick={() => setIsLyricsOpen((open) => !open)}
+                    aria-expanded={isLyricsOpen}
+                  >
+                    {isLyricsOpen ? "Hide lyrics" : "Lyrics"}
+                  </button>
+                )}
                 <label className="sheet-select">
                   Sleep timer
                   <select
@@ -633,19 +938,71 @@ const PlayerBar = ({
                   </div>
                 </div>
               )}
+              {isLyricsOpen && currentSong && (
+                <section
+                  className="sheet-queue lyrics-drawer"
+                  aria-label="Lyrics"
+                  style={{ maxHeight: "28vh", overflowY: "auto", textAlign: "center" }}
+                >
+                  <h3>Lyrics</h3>
+                  {lyricsStatus === "loading" && <p>Finding lyrics…</p>}
+                  {lyricsStatus === "error" && <p>Lyrics are unavailable right now.</p>}
+                  {lyricsStatus === "empty" && <p>No lyrics were found for this track.</p>}
+                  {lyrics.map((line, index) => (
+                    <button
+                      type="button"
+                      key={`${line.time ?? "plain"}-${index}`}
+                      ref={(element) => { lyricLineRefs.current[index] = element; }}
+                      onClick={() => line.time != null && currentSong.duration > 0
+                        && setProgress(Math.min(1, line.time / currentSong.duration))}
+                      aria-current={index === activeLyricIndex ? "true" : undefined}
+                      style={{
+                        display: "block",
+                        width: "100%",
+                        border: 0,
+                        background: "transparent",
+                        color: index === activeLyricIndex ? "var(--color-accent, #18c77a)" : "inherit",
+                        font: "inherit",
+                        padding: "6px 4px",
+                        cursor: line.time == null ? "default" : "pointer",
+                      }}
+                    >
+                      {line.text}
+                    </button>
+                  ))}
+                </section>
+              )}
               {currentSong && (
                 <div className="sheet-queue">
                   <h3>Up next</h3>
-                  {queue.filter((song) => song.id !== currentSong.id).slice(0, 5).map((song) => (
-                    <button
-                      type="button"
-                      className="queue-track-row"
-                      key={song.id}
-                      onClick={() => playSong(song, queue)}
-                    >
-                      <img src={song.image} alt="" loading="lazy" />
-                      <span><strong>{song.title}</strong><small>{song.artist}</small></span>
-                    </button>
+                  {queue.filter((song) => song.id !== currentSong.id).map((song, index, visibleQueue) => (
+                    <div className="queue-track-row" key={song.id}>
+                      <button
+                        type="button"
+                        onClick={() => playSong(song, queue)}
+                        style={{ display: "flex", flex: 1, minWidth: 0, border: 0, background: "transparent", color: "inherit", textAlign: "left", cursor: "pointer" }}
+                      >
+                        <img src={song.image || FALLBACK_COVER} onError={handleCoverError} alt="" loading="lazy" />
+                        <span><strong>{song.title}</strong><small>{song.artist}</small></span>
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Move ${song.title} up`}
+                        disabled={index === 0}
+                        onClick={() => reorderQueue(song.id, visibleQueue[index - 1]?.id)}
+                      >↑</button>
+                      <button
+                        type="button"
+                        aria-label={`Move ${song.title} down`}
+                        disabled={index === visibleQueue.length - 1}
+                        onClick={() => reorderQueue(visibleQueue[index + 1]?.id, song.id)}
+                      >↓</button>
+                      <button
+                        type="button"
+                        aria-label={`Remove ${song.title} from queue`}
+                        onClick={() => removeFromQueue(song.id)}
+                      >×</button>
+                    </div>
                   ))}
                   {queue.filter((song) => song.id !== currentSong.id).length === 0 && (
                     <p className="queue-empty">Add a track to hear what plays next.</p>
@@ -653,7 +1010,8 @@ const PlayerBar = ({
                 </div>
               )}
             </section>
-          </div>
+          </div>,
+          document.body,
         )}
       </div>
       <div className="mobile-mini-player">
@@ -664,7 +1022,7 @@ const PlayerBar = ({
           aria-label={currentSong ? "Open now playing" : "Go to Home"}
         >
           {currentSong?.image ? (
-            <img src={currentSong.image} alt="" />
+            <img src={currentSong.image || FALLBACK_COVER} onError={handleCoverError} alt="" />
           ) : (
             <span className="mini-player-placeholder" aria-hidden="true">♫</span>
           )}

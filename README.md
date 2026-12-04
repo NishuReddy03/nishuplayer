@@ -9,6 +9,9 @@ A modern, feature-rich music player web application built with **React** and **W
 - 🆕 **Multi-Shelf Discovery** - Featured releases, daily 30-day latest songs, weekly charts, trending, mixes, and artists
 - 🎧 **Personalized Daily Discovery** - Local taste profile, time-of-day mixes, and artist/genre recommendations
 - 🎚️ **Equalizer** - Five-band EQ, presets, and live audio visualization
+- 🎛️ **Non-Stop Language Remix** - Dual-deck crossfades, language stations, and adjustable mixing
+- 📊 **Language Discovery** - Ranked charts, popular radio, regional artists, and Best of 2026
+- 🎤 **Lyrics & Drive Mode** - Synced lyrics, queue editing, and large-touch player controls
 - 🔀 **Shuffle Mode** - Randomize playback order
 - 🔁 **Repeat Mode** - Loop current song or queue
 - ❤️ **Favorites** - Save your favorite songs with persistent storage
@@ -66,6 +69,14 @@ npm run preview
 ```bash
 npm run app:sync
 ```
+
+### Build or Download the Android APK
+The Capacitor Android project is in `android/`. After syncing, build a debug APK with:
+```bash
+cd android
+./gradlew assembleDebug
+```
+Pushes to `main` build and publish an APK artifact in GitHub Actions. The rolling Android APK from the latest `main` build is available at [NishuPlayer-debug.apk](https://github.com/NishuReddy03/nishuplayer/releases/latest/download/NishuPlayer-debug.apk).
 
 ## 📂 Project Structure
 

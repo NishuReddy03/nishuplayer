@@ -51,10 +51,12 @@ const Sidebar = ({ activeNav, setActiveNav }) => {
   const navItems = [
     { id: "home", label: "Home", icon: HomeIcon },
     { id: "new-releases", label: "New Releases", icon: PlusIcon },
-    { id: "top-charts", label: "Top Charts", icon: GlobeIcon },
+    { id: "top-charts", label: "Charts", icon: GlobeIcon },
+    { id: "musicians", label: "Musicians", icon: MusicIcon },
     { id: "liked", label: "Liked Songs", icon: HeartIcon },
     { id: "history", label: "History", icon: HistoryIcon },
     { id: "free-music", label: "Free Catalog", icon: MusicIcon },
+    { id: "offline", label: "Offline Ready", icon: PlusIcon },
   ];
 
   return (
@@ -85,6 +87,18 @@ const Sidebar = ({ activeNav, setActiveNav }) => {
           ))}
         </ul>
       </div>
+      <a
+        className="android-download-link"
+        href="https://github.com/NishuReddy03/nishuplayer/releases/latest"
+        target="_blank"
+        rel="noreferrer"
+      >
+        <span aria-hidden="true">↓</span>
+        <span>
+          <strong>Download Android APK</strong>
+          <small>Get the latest release</small>
+        </span>
+      </a>
     </div>
   );
 };
