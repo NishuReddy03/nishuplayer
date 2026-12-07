@@ -1,7 +1,22 @@
 // Music Player Store with Zustand-like pattern
 import React from "react";
 import { buildTasteProfile, normalizeTastePreferences } from "./taste.js";
-import { pinTrackOffline } from "./utils/offlineCache.js";
+import {
+  clearUnpinnedCache,
+  getOfflineStorageLimit,
+  pinTrackOffline,
+  setOfflineStorageLimit as persistOfflineStorageLimit,
+} from "./utils/offlineCache.js";
+import {
+  ACCENT_THEME_PRESETS,
+  CROSSFADE_OPTIONS,
+  MINI_PLAYER_LAYOUTS,
+  OFFLINE_LIMIT_OPTIONS,
+  applyPinnedVersion,
+  buildMeldUpNextQueue,
+  initMeldPins,
+  pinTrackVersion,
+} from "./utils/meldEngine.js";
 import {
   dedupeTracks,
   getCatalogPoolStats,
@@ -99,6 +114,20 @@ export const musicStore = createStore((setState, getState) => {
     tastePreferences,
   });
 
+  const savedAccent = readStoredValue("nishu_accent_preset", "emerald");
+  const accentPreset = ACCENT_THEME_PRESETS.some((preset) => preset.id === savedAccent)
+    ? savedAccent
+    : "emerald";
+  const savedLayout = readStoredValue("nishu_mini_player_layout", "floating-pill");
+  const miniPlayerLayout = MINI_PLAYER_LAYOUTS.some((layout) => layout.id === savedLayout)
+    ? savedLayout
+    : "floating-pill";
+  const savedAutoCache = readStoredValue("nishu_auto_cache_liked", true);
+  const autoCacheLiked = typeof savedAutoCache === "boolean" ? savedAutoCache : true;
+  const offlineStorageLimit = getOfflineStorageLimit();
+  const savedCrossfade = Number(readStoredValue("nishu_crossfade_seconds", 0));
+  const crossfadeSeconds = CROSSFADE_OPTIONS.includes(savedCrossfade) ? savedCrossfade : 0;
+
   return {
     currentSong: null,
     activeAudioQuality: null,
@@ -110,6 +139,11 @@ export const musicStore = createStore((setState, getState) => {
     isShuffle: false,
     isRepeat: false,
     autoplay: true,
+    accentPreset,
+    miniPlayerLayout,
+    autoCacheLiked,
+    offlineStorageLimit,
+    crossfadeSeconds,
     favoriteSongs: Array.isArray(favoriteSongs) ? favoriteSongs : [],
     history: Array.isArray(history) ? history : [],
     skippedTracks,
@@ -155,24 +189,29 @@ export const musicStore = createStore((setState, getState) => {
     languageStation: null,
     isRemixMode: false,
     radioStation: null,
-    remixOverlap: 10,
+    remixOverlap: crossfadeSeconds > 0 ? crossfadeSeconds : 8,
     crossfadeStyle: "equal-power",
     searchPage: 0,
     playlists: [],
 
-    // Action: Play a song
-    playSong: (song, queue = null, initialProgress = 0) => {
+    // Action: Play a song (applies pinned Meld stream and builds Meld-scored Up Next queue)
+    playSong: (song, queue = null, initialProgress = 0, options = {}) => {
       if (!song) return;
 
       setState((state) => {
+        const resolvedSong = options?.skipPinLookup ? song : applyPinnedVersion(song);
+        const nextQueue = resolvedSong.isLive
+          ? (queue || state.queue)
+          : buildMeldUpNextQueue(resolvedSong, queue || state.queue, state);
+
         // Add to history
-        const newHistory = [song, ...state.history.filter((s) => s.id !== song.id)].slice(0, 50);
-        const nextPlayCounts = song.local
+        const newHistory = [resolvedSong, ...state.history.filter((s) => s.id !== resolvedSong.id)].slice(0, 50);
+        const nextPlayCounts = resolvedSong.local
           ? state.playCounts
-          : { ...state.playCounts, [song.id]: (state.playCounts[song.id] || 0) + 1 };
-        const nextRecentPlayIds = song.local
+          : { ...state.playCounts, [resolvedSong.id]: (state.playCounts[resolvedSong.id] || 0) + 1 };
+        const nextRecentPlayIds = resolvedSong.local
           ? state.recentPlayIds
-          : [song.id, ...state.recentPlayIds].slice(0, 50);
+          : [resolvedSong.id, ...state.recentPlayIds].slice(0, 50);
         localStorage.setItem("nishu_history", JSON.stringify(newHistory.filter((item) => !item.local)));
         localStorage.setItem("nishu_play_counts", JSON.stringify(nextPlayCounts));
         localStorage.setItem("nishu_recent_play_ids", JSON.stringify(nextRecentPlayIds));
@@ -184,9 +223,9 @@ export const musicStore = createStore((setState, getState) => {
         });
 
         return {
-          currentSong: song,
-          activeAudioQuality: song.audioQuality || null,
-          queue: queue || state.queue,
+          currentSong: resolvedSong,
+          activeAudioQuality: resolvedSong.audioQuality || null,
+          queue: nextQueue,
           isPlaying: true,
           progress: Math.max(0, Math.min(1, Number(initialProgress) || 0)),
           history: newHistory,
@@ -195,6 +234,25 @@ export const musicStore = createStore((setState, getState) => {
           tasteProfile,
         };
       });
+    },
+
+    switchTrackVersion: async (originalSong, alternative) => {
+      if (!alternative?.url) return null;
+      const baseSong = originalSong || getState().currentSong;
+      await pinTrackVersion(baseSong, alternative);
+      const pinnedTrack = {
+        ...alternative,
+        meldPinned: true,
+        pinnedFromId: baseSong?.id || alternative.id,
+        image: alternative.image && !String(alternative.image).startsWith("data:image/svg+xml")
+          ? alternative.image
+          : (baseSong?.image || alternative.image || ""),
+      };
+      const cleanedQueue = getState().queue.filter(
+        (item) => item.id !== baseSong?.id && item.id !== pinnedTrack.id,
+      );
+      getState().playSong(pinnedTrack, [pinnedTrack, ...cleanedQueue], 0, { skipPinLookup: true });
+      return pinnedTrack;
     },
 
     // Queue items are identified by their stable track IDs.
@@ -213,18 +271,67 @@ export const musicStore = createStore((setState, getState) => {
     }),
 
     setRemixMode: (isRemixMode) => {
-      if (!isRemixMode) languageRemixRequestId += 1;
-      setState({ isRemixMode: Boolean(isRemixMode) });
+      const enabled = Boolean(isRemixMode);
+      if (!enabled) languageRemixRequestId += 1;
+      setState((state) => {
+        const nextCrossfade = enabled
+          ? (state.crossfadeSeconds > 0 ? state.crossfadeSeconds : 8)
+          : 0;
+        localStorage.setItem("nishu_crossfade_seconds", JSON.stringify(nextCrossfade));
+        return {
+          isRemixMode: enabled,
+          crossfadeSeconds: nextCrossfade,
+          remixOverlap: nextCrossfade > 0 ? nextCrossfade : state.remixOverlap,
+        };
+      });
     },
 
     setRemixOverlap: (remixOverlap) => {
       const overlap = Number(remixOverlap);
-      if ([6, 10, 14].includes(overlap)) setState({ remixOverlap: overlap });
+      if ([4, 6, 8, 10, 12, 14].includes(overlap)) setState({ remixOverlap: overlap });
     },
 
     setCrossfadeStyle: (crossfadeStyle) => {
       if (["equal-power", "beat-drop"].includes(crossfadeStyle)) setState({ crossfadeStyle });
     },
+
+    setAccentPreset: (accentPreset) => {
+      if (!ACCENT_THEME_PRESETS.some((preset) => preset.id === accentPreset)) return;
+      localStorage.setItem("nishu_accent_preset", JSON.stringify(accentPreset));
+      setState({ accentPreset });
+    },
+
+    setMiniPlayerLayout: (miniPlayerLayout) => {
+      if (!MINI_PLAYER_LAYOUTS.some((layout) => layout.id === miniPlayerLayout)) return;
+      localStorage.setItem("nishu_mini_player_layout", JSON.stringify(miniPlayerLayout));
+      setState({ miniPlayerLayout });
+    },
+
+    setAutoCacheLiked: (enabled) => {
+      const nextValue = Boolean(enabled);
+      localStorage.setItem("nishu_auto_cache_liked", JSON.stringify(nextValue));
+      setState({ autoCacheLiked: nextValue });
+    },
+
+    setOfflineStorageLimit: async (limit) => {
+      const numeric = Number(limit);
+      if (!OFFLINE_LIMIT_OPTIONS.includes(numeric)) return;
+      const persisted = await persistOfflineStorageLimit(numeric);
+      setState({ offlineStorageLimit: persisted });
+    },
+
+    setCrossfadeSeconds: (seconds) => {
+      const numeric = Number(seconds);
+      if (!CROSSFADE_OPTIONS.includes(numeric)) return;
+      localStorage.setItem("nishu_crossfade_seconds", JSON.stringify(numeric));
+      setState((state) => ({
+        crossfadeSeconds: numeric,
+        remixOverlap: numeric > 0 ? numeric : state.remixOverlap,
+        isRemixMode: numeric > 0 ? state.isRemixMode : false,
+      }));
+    },
+
+    clearUnpinnedOfflineCache: () => clearUnpinnedCache(),
 
     startRadioStation: (station, tracks = []) => {
       if (!station?.query || !Array.isArray(tracks) || !tracks.length) return;
@@ -454,7 +561,7 @@ export const musicStore = createStore((setState, getState) => {
         const tasteProfile = persistTasteProfile({ ...state, favoriteSongs: newFavorites });
         return { favoriteSongs: newFavorites, tasteProfile };
       });
-      if (shouldAutoCache) {
+      if (shouldAutoCache && getState().autoCacheLiked) {
         pinTrackOffline(song).catch((error) => {
           console.warn("Could not cache favorited track for offline listening:", error);
         });
@@ -886,7 +993,9 @@ export const musicStore = createStore((setState, getState) => {
   };
 });
 
-// Initialize persistent IndexedDB catalog pool and keep store synced
+// Initialize persistent IndexedDB catalog pool & Meld pinned streams
+void initMeldPins();
+
 initCatalogPool().then(() => {
   const stats = getCatalogPoolStats();
   musicStore.setState({
@@ -963,6 +1072,13 @@ export const useMusicStoreWithActions = () => {
     setRemixMode: s.setRemixMode,
     setRemixOverlap: s.setRemixOverlap,
     setCrossfadeStyle: s.setCrossfadeStyle,
+    setAccentPreset: s.setAccentPreset,
+    setMiniPlayerLayout: s.setMiniPlayerLayout,
+    setAutoCacheLiked: s.setAutoCacheLiked,
+    setOfflineStorageLimit: s.setOfflineStorageLimit,
+    setCrossfadeSeconds: s.setCrossfadeSeconds,
+    clearUnpinnedOfflineCache: s.clearUnpinnedOfflineCache,
+    switchTrackVersion: s.switchTrackVersion,
     setTastePreferences: s.setTastePreferences,
     loadMoreSearchResults: s.loadMoreSearchResults,
     resetSearchPage: s.resetSearchPage,

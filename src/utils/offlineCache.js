@@ -1,8 +1,19 @@
 const AUDIO_CACHE_NAME = "nishu-offline-audio-v1";
 const DATABASE_NAME = "nishu-offline-metadata-v1";
 const STORE_NAME = "tracks";
-const MAX_TRACKS = 60;
+const LIMIT_STORAGE_KEY = "nishu_offline_limit";
+const ALLOWED_OFFLINE_LIMITS = [25, 50, 100];
+const DEFAULT_MAX_TRACKS = 50;
 const CHANGE_EVENT = "nishu-offline-cache-change";
+
+export const getOfflineStorageLimit = () => {
+  try {
+    const raw = Number(localStorage.getItem(LIMIT_STORAGE_KEY));
+    return ALLOWED_OFFLINE_LIMITS.includes(raw) ? raw : DEFAULT_MAX_TRACKS;
+  } catch {
+    return DEFAULT_MAX_TRACKS;
+  }
+};
 
 let databasePromise;
 let limitEnforcement = Promise.resolve();
@@ -77,20 +88,60 @@ const removeRecordAndResponses = async (record) => {
 };
 
 const enforceLimit = () => {
+  const maxTracks = getOfflineStorageLimit();
   const task = limitEnforcement.then(async () => {
     const records = await readAllRecords();
-    if (records.length <= MAX_TRACKS) return;
+    if (records.length <= maxTracks) return;
     const leastRecentlyUsed = records.sort((left, right) => (
       Number(Boolean(left.pinned)) - Number(Boolean(right.pinned))
       || left.lastAccessed - right.lastAccessed
     ));
-    const removeCount = records.length - MAX_TRACKS;
+    const removeCount = records.length - maxTracks;
     for (const record of leastRecentlyUsed.slice(0, removeCount)) {
       await removeRecordAndResponses(record);
     }
   });
   limitEnforcement = task.catch(() => undefined);
   return task;
+};
+
+export const setOfflineStorageLimit = async (limit) => {
+  const numeric = Number(limit);
+  const resolved = ALLOWED_OFFLINE_LIMITS.includes(numeric) ? numeric : DEFAULT_MAX_TRACKS;
+  try {
+    localStorage.setItem(LIMIT_STORAGE_KEY, String(resolved));
+  } catch {
+    // Ignore storage write errors in restricted environments.
+  }
+  await enforceLimit();
+  notifyChanged();
+  return resolved;
+};
+
+export const clearUnpinnedCache = async () => {
+  if (!("indexedDB" in globalThis)) return 0;
+  const records = await readAllRecords();
+  const unpinned = records.filter((record) => !record.pinned);
+  for (const record of unpinned) {
+    await removeRecordAndResponses(record);
+  }
+  notifyChanged();
+  return unpinned.length;
+};
+
+export const getOfflineCacheStats = async () => {
+  if (!("indexedDB" in globalThis)) return { total: 0, pinned: 0, unpinned: 0 };
+  try {
+    const records = await readAllRecords();
+    const pinned = records.filter((record) => Boolean(record.pinned)).length;
+    return {
+      total: records.length,
+      pinned,
+      unpinned: records.length - pinned,
+    };
+  } catch {
+    return { total: 0, pinned: 0, unpinned: 0 };
+  }
 };
 
 export const getCachedAudioObjectUrl = async (url) => {

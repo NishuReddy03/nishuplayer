@@ -195,8 +195,11 @@ export const useAudio = () => {
   const preloadNext = React.useCallback(() => {
     const state = musicStore.getState();
     const outgoing = activeDeckRef.current;
-    if (!state.isRemixMode || !outgoing || !Number.isFinite(outgoing.duration)
-      || outgoing.duration - outgoing.currentTime > 15) return;
+    const overlap = Number(state.crossfadeSeconds) > 0
+      ? Number(state.crossfadeSeconds)
+      : (state.isRemixMode ? (Number(state.remixOverlap) || 10) : 0);
+    if (overlap <= 0 || !outgoing || !Number.isFinite(outgoing.duration)
+      || outgoing.duration - outgoing.currentTime > Math.max(15, overlap + 5)) return;
     const incoming = activeDeckRef.current === originalAudioRef.current
       ? secondAudioRef.current
       : originalAudioRef.current;
@@ -447,11 +450,13 @@ export const useAudio = () => {
     const checkCrossfade = () => {
       const audio = activeDeckRef.current;
       const state = musicStore.getState();
-      if (!state.isRemixMode || !audio || !Number.isFinite(audio.duration) || audio.duration <= 0) return;
+      const overlap = Number(state.crossfadeSeconds) > 0
+        ? Number(state.crossfadeSeconds)
+        : (state.isRemixMode ? (Number(state.remixOverlap) || 10) : 0);
+      if (overlap <= 0 || !audio || !Number.isFinite(audio.duration) || audio.duration <= 0) return;
       const nextSong = nextTrackForState(state);
       if (!nextSong || crossfadeRef.current) return;
       preloadNext();
-      const overlap = Number(state.remixOverlap) || 10;
       if (audio.duration - audio.currentTime <= overlap) {
         beginCrossfade(nextSong, overlap, state.crossfadeStyle || "equal-power");
       }
@@ -489,7 +494,9 @@ export const useAudio = () => {
       document.addEventListener(type, onUserInteraction, { once: true });
     });
     const unsubscribe = musicStore.subscribe((state, previousState) => {
-      if (!state.isRemixMode && previousState.isRemixMode && crossfadeRef.current) {
+      const wasCrossfadeOn = previousState.isRemixMode || Number(previousState.crossfadeSeconds) > 0;
+      const isCrossfadeOn = state.isRemixMode || Number(state.crossfadeSeconds) > 0;
+      if (!isCrossfadeOn && wasCrossfadeOn && crossfadeRef.current) {
         cancelCrossfade();
       }
       if (state.currentSong !== previousState.currentSong && crossfadeRef.current

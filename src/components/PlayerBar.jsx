@@ -1,7 +1,9 @@
 import React from "react";
 import { createPortal } from "react-dom";
+import { getSyncedLyrics } from "../api.js";
 import { useMusicStoreWithActions } from "../store";
-import { CoverImage } from "./BrowseViews.jsx";
+import { findAlternativeStreams, formatStreamQualityLabel } from "../utils/meldEngine.js";
+import { CoverImage, formatSourceBadge } from "./BrowseViews.jsx";
 import OfflinePinButton from "./OfflinePinButton.jsx";
 
 const FALLBACK_COVER = "data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 64 64%22%3E%3Crect width=%2264%22 height=%2264%22 fill=%22%231a2229%22/%3E%3Cpath d=%22M20 42V22l24 10-24 10%22 fill=%22%2358e3a4%22/%3E%3C/svg%3E";
@@ -9,6 +11,68 @@ const FALLBACK_COVER = "data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/200
 const handleCoverError = (event) => {
   event.currentTarget.onerror = null;
   event.currentTarget.src = FALLBACK_COVER;
+};
+
+const parseLrcLines = (lrcText) => {
+  if (!lrcText || typeof lrcText !== "string") return [];
+  return lrcText
+    .split(/\r?\n/)
+    .flatMap((line) => {
+      const timestamps = [...line.matchAll(/\[(\d+):(\d+(?:\.\d+)?)\]/g)];
+      if (!timestamps.length) return [];
+      const text = line.replace(/\[\d+:\d+(?:\.\d+)?\]/g, "").trim();
+      if (!text) return [];
+      return timestamps.map((match) => ({
+        time: Number(match[1]) * 60 + Number(match[2]),
+        text,
+      }));
+    })
+    .sort((a, b) => a.time - b.time);
+};
+
+const normalizeLyricsResult = (result) => {
+  if (!result) return { lines: [], synced: false };
+  const mapItems = (items) => items
+    .map((item) => (typeof item === "string"
+      ? { time: null, text: item.trim() }
+      : {
+          time: item?.time != null && Number.isFinite(Number(item.time)) ? Number(item.time) : null,
+          text: String(item?.text ?? item?.line ?? "").trim(),
+        }))
+    .filter((item) => item.text);
+
+  if (Array.isArray(result)) {
+    const lines = mapItems(result);
+    return { lines, synced: lines.some((line) => line.time != null) };
+  }
+  if (Array.isArray(result.lines)) {
+    const lines = mapItems(result.lines);
+    return {
+      lines,
+      synced: Boolean(result.synced ?? result.isSynced ?? lines.some((line) => line.time != null)),
+    };
+  }
+  if (Array.isArray(result.synced)) {
+    const lines = mapItems(result.synced);
+    if (lines.length) return { lines, synced: true };
+  }
+  const syncedLines = parseLrcLines(result.syncedLyrics);
+  if (syncedLines.length) {
+    return { lines: syncedLines, synced: true };
+  }
+  if (typeof result.plainLyrics === "string" && result.plainLyrics.trim()) {
+    const plainLines = result.plainLyrics
+      .split(/\r?\n/)
+      .map((text) => text.trim())
+      .filter(Boolean)
+      .map((text) => ({ time: null, text }));
+    return { lines: plainLines, synced: false };
+  }
+  if (Array.isArray(result.plain)) {
+    const plainLines = mapItems(result.plain);
+    return { lines: plainLines, synced: false };
+  }
+  return { lines: [], synced: false };
 };
 
 // Icon components (inline SVGs)
@@ -98,6 +162,7 @@ const PlayerBar = ({
   eqLabels = [],
   setEqBand,
   setEqPreset,
+  onSeek,
   onOpenMusician,
   onOpenAlbum,
   ambientRgb = "29, 185, 84",
@@ -121,6 +186,7 @@ const PlayerBar = ({
     autoplay,
     favoriteSongs,
     activeAudioQuality,
+    miniPlayerLayout,
     isRemixMode,
     remixOverlap,
     crossfadeStyle,
@@ -135,6 +201,7 @@ const PlayerBar = ({
     toggleAutoplay,
     toggleFavorite,
     playSong,
+    switchTrackVersion,
     pausePlayback,
     setPlaybackRate,
     setProgress,
@@ -153,9 +220,21 @@ const PlayerBar = ({
   const [isLyricsOpen, setIsLyricsOpen] = React.useState(false);
   const [lyrics, setLyrics] = React.useState([]);
   const [lyricsStatus, setLyricsStatus] = React.useState("idle");
+  const [isLyricsSynced, setIsLyricsSynced] = React.useState(false);
   const [isDriveMode, setIsDriveMode] = React.useState(false);
+  const [isSwitchVersionOpen, setIsSwitchVersionOpen] = React.useState(false);
+  const [alternatives, setAlternatives] = React.useState([]);
+  const [alternativesLoading, setAlternativesLoading] = React.useState(false);
+  const [switchingVersionId, setSwitchingVersionId] = React.useState("");
+  const [switchStatusMessage, setSwitchStatusMessage] = React.useState("");
   const latestVolumeRef = React.useRef(volume);
   const lyricLineRefs = React.useRef([]);
+  const lyricsContainerRef = React.useRef(null);
+
+  const closeNowPlaying = React.useCallback(() => {
+    setIsNowPlayingOpen(false);
+    setIsLyricsOpen(false);
+  }, []);
 
   React.useEffect(() => {
     latestVolumeRef.current = volume;
@@ -192,7 +271,7 @@ const PlayerBar = ({
     if (!isNowPlayingOpen) return undefined;
     const previousOverflow = document.body.style.overflow;
     const handleKeyDown = (event) => {
-      if (event.key === "Escape") setIsNowPlayingOpen(false);
+      if (event.key === "Escape") closeNowPlaying();
     };
     document.body.style.overflow = "hidden";
     document.addEventListener("keydown", handleKeyDown);
@@ -200,7 +279,7 @@ const PlayerBar = ({
       document.body.style.overflow = previousOverflow;
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [isNowPlayingOpen]);
+  }, [isNowPlayingOpen, closeNowPlaying]);
 
   React.useEffect(() => {
     const canvases = [visualizerRef.current, sheetVisualizerRef.current].filter(Boolean);
@@ -245,42 +324,75 @@ const PlayerBar = ({
   }, [analyserNode, isPlaying, isNowPlayingOpen, ambientRgb]);
 
   React.useEffect(() => {
-    if (!isLyricsOpen || !currentSong) return undefined;
+    if (!currentSong || currentSong.isLive || currentSong.live || currentSong.streamType === "live") {
+      setLyrics([]);
+      setIsLyricsSynced(false);
+      setLyricsStatus("idle");
+      return undefined;
+    }
     const controller = new AbortController();
-    const params = new URLSearchParams({
-      track_name: currentSong.title || "",
-      artist_name: currentSong.artist || "",
-    });
-    if (Number(currentSong.duration) > 0) params.set("duration", String(Math.round(currentSong.duration)));
     setLyricsStatus("loading");
     setLyrics([]);
-    fetch(`https://lrclib.net/api/get?${params}`, { signal: controller.signal })
-      .then((response) => {
-        if (!response.ok) throw new Error(`Lyrics lookup failed (${response.status})`);
-        return response.json();
-      })
+    setIsLyricsSynced(false);
+    lyricLineRefs.current = [];
+    getSyncedLyrics(
+      {
+        title: currentSong.title,
+        artist: currentSong.artist,
+        album: currentSong.album,
+        duration: currentSong.duration,
+      },
+      { signal: controller.signal },
+    )
       .then((result) => {
-        const rawLines = result.syncedLyrics
-          ? result.syncedLyrics.split(/\r?\n/).flatMap((line) => {
-              const timestamps = [...line.matchAll(/\[(\d+):(\d+(?:\.\d+)?)\]/g)];
-              const text = line.replace(/\[\d+:\d+(?:\.\d+)?\]/g, "").trim();
-              return timestamps.map((match) => ({
-                time: Number(match[1]) * 60 + Number(match[2]),
-                text,
-              }));
-          })
-          : (result.plainLyrics || "").split(/\r?\n/).filter(Boolean).map((text) => ({ time: null, text }));
-        setLyrics(rawLines);
-        setLyricsStatus(rawLines.length ? "ready" : "empty");
+        if (controller.signal.aborted) return;
+        const { lines, synced } = normalizeLyricsResult(result);
+        setLyrics(lines);
+        setIsLyricsSynced(synced);
+        setLyricsStatus(lines.length ? "ready" : "empty");
       })
       .catch((error) => {
-        if (error.name !== "AbortError") {
+        if (error?.name !== "AbortError" && !controller.signal.aborted) {
           console.warn("Lyrics lookup failed:", error);
           setLyricsStatus("error");
         }
       });
     return () => controller.abort();
-  }, [isLyricsOpen, currentSong]);
+  }, [
+    currentSong?.id,
+    currentSong?.title,
+    currentSong?.artist,
+    currentSong?.album,
+    currentSong?.duration,
+    currentSong?.isLive,
+    currentSong?.live,
+    currentSong?.streamType,
+  ]);
+
+  const loadAlternativeStreams = React.useCallback(async (song) => {
+    if (!song) return;
+    setAlternativesLoading(true);
+    setSwitchStatusMessage("");
+    try {
+      const found = await findAlternativeStreams(song);
+      setAlternatives(found);
+    } catch (error) {
+      console.warn("Could not find alternative streams:", error);
+      setAlternatives([song]);
+    } finally {
+      setAlternativesLoading(false);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    if (!isSwitchVersionOpen || !currentSong) return undefined;
+    void loadAlternativeStreams(currentSong);
+    const handleKeyDown = (event) => {
+      if (event.key === "Escape") setIsSwitchVersionOpen(false);
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => document.removeEventListener("keydown", handleKeyDown);
+  }, [isSwitchVersionOpen, currentSong?.id, loadAlternativeStreams]);
 
   const formatTime = (seconds) => {
     if (!seconds || isNaN(seconds)) return "0:00";
@@ -333,18 +445,18 @@ const PlayerBar = ({
     : activeAudioQuality?.bitrate
       ? `${activeAudioQuality.bitrate}kbps${activeAudioQuality.bitrate >= 320 ? " HQ" : ""}`
       : activeAudioQuality?.format || "Quality unknown";
-  const sourceLabel = currentSong?.source
-    || (currentSong?.local ? "Local" : currentSong?.id?.startsWith("jam-") ? "Jamendo" : "Open Music");
-  const sourcePillLabel = `${qualityLabel}${currentSong?.royaltyFree ? " CC" : sourceLabel ? ` ${sourceLabel}` : ""}`;
+  const sourceBadge = currentSong ? formatSourceBadge(currentSong) : "";
+  const sourcePillLabel = sourceBadge ? `${sourceBadge} · ${qualityLabel}` : qualityLabel;
   const isLiveTrack = Boolean(currentSong?.isLive || currentSong?.live || currentSong?.streamType === "live");
+  const hasExplicitDj = Boolean(currentSong?.djName || currentSong?.liveDj || currentSong?.dj);
   const djLabel = currentSong?.djName || currentSong?.liveDj || currentSong?.dj || "Live DJ";
-  const lyricPosition = progress * (currentSong?.duration || 0);
+  const currentTime = progress * (currentSong?.duration || 0);
   const rawLiveProgress = Number(currentSong?.liveProgress);
   const displayProgress = isLiveTrack && Number.isFinite(rawLiveProgress)
     ? Math.max(0, Math.min(1, rawLiveProgress > 1 ? rawLiveProgress / 100 : rawLiveProgress))
     : progress;
   const activeLyricIndex = lyrics.reduce((activeIndex, line, index) => (
-    line.time != null && line.time <= lyricPosition ? index : activeIndex
+    line.time != null && line.time <= currentTime ? index : activeIndex
   ), -1);
   const isRemixActive = Boolean(isRemixMode && currentSong);
   const remixLanguageLabel = languageStation?.language === "all"
@@ -354,11 +466,37 @@ const PlayerBar = ({
 
   React.useEffect(() => {
     if (activeLyricIndex < 0 || !isLyricsOpen) return;
-    lyricLineRefs.current[activeLyricIndex]?.scrollIntoView({
+    const container = lyricsContainerRef.current;
+    const lineNode = lyricLineRefs.current[activeLyricIndex];
+    if (container && lineNode) {
+      const targetTop = lineNode.offsetTop - container.clientHeight / 2 + lineNode.clientHeight / 2;
+      if (typeof container.scrollTo === "function") {
+        container.scrollTo({ top: Math.max(0, targetTop), behavior: "smooth" });
+      } else {
+        container.scrollTop = Math.max(0, targetTop);
+      }
+      return;
+    }
+    lineNode?.scrollIntoView?.({
       block: "center",
       behavior: "smooth",
     });
   }, [activeLyricIndex, isLyricsOpen]);
+
+  const handleSelectAlternative = async (alternative) => {
+    if (!currentSong || !alternative?.url || switchingVersionId) return;
+    setSwitchingVersionId(alternative.id || alternative.url);
+    try {
+      await switchTrackVersion(currentSong, alternative);
+      setSwitchStatusMessage(`Pinned ${alternative.source || "stream"} version`);
+      setIsSwitchVersionOpen(false);
+    } catch (error) {
+      console.warn("Failed to switch stream version:", error);
+      setSwitchStatusMessage("Could not switch stream version");
+    } finally {
+      setSwitchingVersionId("");
+    }
+  };
 
   const handleDownload = async () => {
     if (!currentSong?.royaltyFree || !currentSong.url) return;
@@ -390,7 +528,7 @@ const PlayerBar = ({
   };
 
   return (
-    <div className="playerbar">
+    <div className={`playerbar layout-${miniPlayerLayout || "floating-pill"}`} data-mini-player-layout={miniPlayerLayout || "floating-pill"}>
       {isPlaying && currentSong && (
         <canvas
           ref={visualizerRef}
@@ -429,7 +567,7 @@ const PlayerBar = ({
                 </button>
                 <span
                   className="quality-source-pill"
-                  title={`Active stream: ${qualityLabel}${activeAudioQuality?.format ? ` ${activeAudioQuality.format}` : ""} · ${sourceLabel}${currentSong.royaltyFree ? " · Creative Commons licensed" : ""}`}
+                  title={`Active stream: ${sourceBadge} · ${qualityLabel}${activeAudioQuality?.format ? ` (${activeAudioQuality.format})` : ""}${currentSong.royaltyFree ? " · Creative Commons licensed" : ""}`}
                 >
                   {sourcePillLabel}
                 </span>
@@ -464,13 +602,13 @@ const PlayerBar = ({
                   ● LIVE DJ MIXING • {remixLanguageLabel} Non-Stop
                 </span>
               )}
-              {isLiveTrack && !isRemixActive && (
+              {isLiveTrack && (
                 <span
-                  className="quality-source-pill live-dj-badge"
-                  title={`Live broadcast${djLabel ? ` hosted by ${djLabel}` : ""}`}
-                  style={{ display: "inline-flex", marginTop: 4, color: "#e45252" }}
+                  className="live-stream-badge"
+                  title={`Live stream${hasExplicitDj ? ` hosted by ${djLabel}` : ""}`}
+                  style={{ marginTop: 4 }}
                 >
-                  ● ON AIR · {djLabel}
+                  LIVE STREAM{hasExplicitDj ? ` · ${djLabel}` : ""}
                 </span>
               )}
             </div>
@@ -560,7 +698,7 @@ const PlayerBar = ({
             <div className="progress-fill" style={{ width: `${displayProgress * 100}%` }} />
           </div>
           <span className="time-text">
-            {currentSong ? formatTime(currentSong.duration) : "0:00"}
+            {currentSong ? (isLiveTrack ? "LIVE STREAM" : formatTime(currentSong.duration)) : "0:00"}
           </span>
         </div>
         {isRemixActive && <RemixDeckIndicators progress={progress} crossfadeProgress={crossfadeProgress} />}
@@ -655,14 +793,43 @@ const PlayerBar = ({
           <>
             <button
               type="button"
-              className="studio-tool-btn player-lyrics-button"
+              className={`studio-tool-btn switch-version-btn${isSwitchVersionOpen ? " active" : ""}`}
+              onClick={() => setIsSwitchVersionOpen(true)}
+              aria-expanded={isSwitchVersionOpen}
+              aria-label="Switch Version"
+              title="Switch stream version across Audius, Jamendo & Internet Archive"
+            >
+              Switch Version
+            </button>
+            <button
+              type="button"
+              className={`studio-tool-btn player-lyrics-button${isLyricsOpen && isNowPlayingOpen ? " active" : ""}`}
               onClick={() => {
-                setIsNowPlayingOpen(true);
-                setIsLyricsOpen(true);
+                if (isNowPlayingOpen && isLyricsOpen) {
+                  setIsLyricsOpen(false);
+                  setIsNowPlayingOpen(false);
+                } else {
+                  setIsNowPlayingOpen(true);
+                  setIsLyricsOpen(true);
+                }
               }}
+              aria-pressed={isLyricsOpen && isNowPlayingOpen}
               aria-label="Lyrics"
             >
-              Lyrics
+              Lyrics{isLyricsSynced ? " •" : ""}
+            </button>
+            <button
+              type="button"
+              className={`studio-tool-btn player-queue-button${isNowPlayingOpen && !isLyricsOpen && !isDriveMode ? " active" : ""}`}
+              onClick={() => {
+                setIsLyricsOpen(false);
+                setIsDriveMode(false);
+                setIsNowPlayingOpen((open) => !open);
+              }}
+              aria-expanded={isNowPlayingOpen}
+              aria-label="Up Next Queue"
+            >
+              Up Next ({Math.max(0, queue.filter((song) => song.id !== currentSong.id).length)})
             </button>
             <button
               type="button"
@@ -744,8 +911,8 @@ const PlayerBar = ({
           <div
             className="now-playing-overlay"
             role="presentation"
-            onClick={() => setIsNowPlayingOpen(false)}
-            style={isLyricsOpen || isDriveMode ? {
+            onClick={closeNowPlaying}
+            style={isNowPlayingOpen ? {
               display: "flex",
               position: "fixed",
               inset: 0,
@@ -768,7 +935,7 @@ const PlayerBar = ({
               <button
                 type="button"
                 className="sheet-close-btn"
-                onClick={() => setIsNowPlayingOpen(false)}
+                onClick={closeNowPlaying}
                 aria-label="Close now playing"
               >
                 ×
@@ -812,13 +979,22 @@ const PlayerBar = ({
                           ● LIVE DJ MIXING • {remixLanguageLabel} Non-Stop
                         </small>
                       )}
-                      {isLiveTrack && !isRemixActive && (
-                        <small className="live-dj-badge" style={{ color: "#e45252", fontWeight: 700 }}>
-                          ● ON AIR · {djLabel}
-                        </small>
+                      {isLiveTrack && (
+                        <span
+                          className="live-stream-badge"
+                          title={`Live stream${hasExplicitDj ? ` hosted by ${djLabel}` : ""}`}
+                          style={{ marginTop: 6 }}
+                        >
+                          LIVE STREAM{hasExplicitDj ? ` · ${djLabel}` : ""}
+                        </span>
                       )}
                     </div>
-                    <span className="quality-source-pill">{sourcePillLabel}</span>
+                    <span
+                      className="quality-source-pill"
+                      title={`Active stream: ${sourceBadge} · ${qualityLabel}${currentSong.royaltyFree ? " · Creative Commons licensed" : ""}`}
+                    >
+                      {sourcePillLabel}
+                    </span>
                     <button
                       type="button"
                       className={`sheet-favorite ${isFavorite ? "active" : ""}`}
@@ -840,8 +1016,8 @@ const PlayerBar = ({
                       <div className="progress-fill" style={{ width: `${displayProgress * 100}%` }} />
                     </div>
                     <div className="sheet-time-row">
-                      <span>{formatTime(progress * currentSong.duration)}</span>
-                      <span>{formatTime(currentSong.duration)}</span>
+                      <span>{formatTime(progress * (currentSong.duration || 0))}</span>
+                      <span>{isLiveTrack ? "LIVE STREAM" : formatTime(currentSong.duration)}</span>
                     </div>
                   </div>
                   {isRemixActive && (
@@ -940,14 +1116,24 @@ const PlayerBar = ({
                   {isDriveMode ? "Exit Drive Mode" : "Drive Mode"}
                 </button>
                 {currentSong && (
-                  <button
-                    type="button"
-                    className="sheet-eq-toggle"
-                    onClick={() => setIsLyricsOpen((open) => !open)}
-                    aria-expanded={isLyricsOpen}
-                  >
-                    {isLyricsOpen ? "Hide lyrics" : "Lyrics"}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className="sheet-eq-toggle switch-version-sheet-btn"
+                      onClick={() => setIsSwitchVersionOpen(true)}
+                      aria-expanded={isSwitchVersionOpen}
+                    >
+                      Switch Version
+                    </button>
+                    <button
+                      type="button"
+                      className={`sheet-eq-toggle${isLyricsOpen ? " active" : ""}`}
+                      onClick={() => setIsLyricsOpen((open) => !open)}
+                      aria-expanded={isLyricsOpen}
+                    >
+                      {isLyricsOpen ? "Hide lyrics" : "Lyrics"}
+                    </button>
+                  </>
                 )}
                 <label className="sheet-select">
                   Sleep timer
@@ -1030,11 +1216,29 @@ const PlayerBar = ({
               )}
               {isLyricsOpen && currentSong && (
                 <section
+                  ref={lyricsContainerRef}
                   className="sheet-queue lyrics-drawer"
                   aria-label="Lyrics"
-                  style={{ maxHeight: "28vh", overflowY: "auto", textAlign: "center" }}
                 >
-                  <h3>Lyrics</h3>
+                  <div
+                    className="lyrics-drawer-header"
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      marginBottom: 8,
+                    }}
+                  >
+                    <h3 style={{ margin: 0 }}>Lyrics</h3>
+                    {lyricsStatus === "ready" && (
+                      <span
+                        className={`lyrics-mode-badge ${isLyricsSynced ? "synced" : "plain"}`}
+                      >
+                        {isLyricsSynced ? "Live Synced · LRCLIB" : "Plain · LRCLIB"}
+                      </span>
+                    )}
+                  </div>
                   {lyricsStatus === "loading" && <p>Finding lyrics…</p>}
                   {lyricsStatus === "error" && <p>Lyrics are unavailable right now.</p>}
                   {lyricsStatus === "empty" && <p>No lyrics were found for this track.</p>}
@@ -1042,29 +1246,32 @@ const PlayerBar = ({
                     <button
                       type="button"
                       key={`${line.time ?? "plain"}-${index}`}
+                      className={`lyric-line${index === activeLyricIndex ? " active" : ""}`}
                       ref={(element) => { lyricLineRefs.current[index] = element; }}
-                      onClick={() => line.time != null && currentSong.duration > 0
-                        && setProgress(Math.min(1, line.time / currentSong.duration))}
+                      onClick={() => {
+                        if (line.time != null && Number(currentSong.duration) > 0) {
+                          const nextProgress = Math.max(0, Math.min(1, line.time / currentSong.duration));
+                          onSeek?.(nextProgress);
+                          setProgress(nextProgress);
+                        }
+                      }}
+                      title={line.time != null ? `Jump to ${formatTime(line.time)}` : undefined}
                       aria-current={index === activeLyricIndex ? "true" : undefined}
                       style={{
-                        display: "block",
-                        width: "100%",
-                        border: 0,
-                        background: "transparent",
-                        color: index === activeLyricIndex ? "var(--color-accent, #18c77a)" : "inherit",
-                        font: "inherit",
-                        padding: "6px 4px",
-                        cursor: line.time == null ? "default" : "pointer",
+                        cursor: line.time == null || !currentSong.duration ? "default" : "pointer",
                       }}
                     >
-                      {line.text}
+                      {line.time != null && (
+                        <span className="lyric-timestamp">{formatTime(line.time)}</span>
+                      )}
+                      <span className="lyric-text">{line.text}</span>
                     </button>
                   ))}
                 </section>
               )}
               {currentSong && (
-                <details className="sheet-queue">
-                  <summary>Up next <span>{queue.filter((song) => song.id !== currentSong.id).length} tracks</span></summary>
+                <details className="sheet-queue" open={!isLyricsOpen}>
+                  <summary>Up next <span>{queue.filter((song) => song.id !== currentSong.id).length} tracks · Meld Scored</span></summary>
                   {queue.filter((song) => song.id !== currentSong.id).map((song, index, visibleQueue) => (
                     <div className="queue-track-row" key={song.id}>
                       <button
@@ -1103,8 +1310,111 @@ const PlayerBar = ({
           </div>,
           document.body,
         )}
+        {isSwitchVersionOpen && currentSong && createPortal(
+          <div
+            className="meld-drawer-overlay"
+            role="presentation"
+            onClick={() => setIsSwitchVersionOpen(false)}
+          >
+            <section
+              className="meld-drawer switch-version-drawer"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Switch Version or Re-Match Stream"
+              onClick={(event) => event.stopPropagation()}
+            >
+              <header className="meld-drawer-header">
+                <div>
+                  <p className="eyebrow">MELD STREAM MATCHER</p>
+                  <h2>Switch Version / Re-Match Stream</h2>
+                  <p className="meld-drawer-sub">
+                    {currentSong.title} · {currentSong.artist}
+                  </p>
+                </div>
+                <div className="meld-drawer-header-actions">
+                  <button
+                    type="button"
+                    className="meld-rematch-btn"
+                    onClick={() => loadAlternativeStreams(currentSong)}
+                    disabled={alternativesLoading}
+                  >
+                    {alternativesLoading ? "Scanning..." : "↻ Re-Match"}
+                  </button>
+                  <button
+                    type="button"
+                    className="meld-drawer-close"
+                    onClick={() => setIsSwitchVersionOpen(false)}
+                    aria-label="Close Switch Version drawer"
+                  >
+                    ×
+                  </button>
+                </div>
+              </header>
+              {switchStatusMessage && (
+                <p className="meld-switch-status" role="status">{switchStatusMessage}</p>
+              )}
+              <div className="meld-alternatives-list">
+                {alternativesLoading && alternatives.length === 0 ? (
+                  <div className="meld-alternatives-loading" role="status">
+                    Scanning Audius, Jamendo, and Internet Archive for matching streams...
+                  </div>
+                ) : alternatives.length === 0 ? (
+                  <div className="meld-alternatives-empty">
+                    No alternative streams matched right now. Try Re-Match to search again.
+                  </div>
+                ) : (
+                  alternatives.map((alt) => {
+                    const isCurrent = alt.id === currentSong.id || alt.url === currentSong.url;
+                    const isBusy = switchingVersionId === (alt.id || alt.url);
+                    return (
+                      <button
+                        type="button"
+                        key={`${alt.id}-${alt.url}`}
+                        className={`meld-alternative-row${isCurrent ? " is-current" : ""}${alt.isPinned ? " is-pinned" : ""}`}
+                        onClick={() => handleSelectAlternative(alt)}
+                        disabled={Boolean(switchingVersionId)}
+                      >
+                        <img
+                          src={alt.image || FALLBACK_COVER}
+                          alt=""
+                          onError={handleCoverError}
+                          className="meld-alt-cover"
+                        />
+                        <div className="meld-alt-info">
+                          <strong>{alt.title}</strong>
+                          <small>{alt.artist}</small>
+                          <div className="meld-alt-badges">
+                            <span className="song-source-badge source-license-pill">
+                              {formatSourceBadge(alt)}
+                            </span>
+                            <span className="meld-alt-quality">
+                              {formatStreamQualityLabel(alt)}
+                            </span>
+                            <span className="meld-alt-duration">
+                              {alt.duration ? formatTime(alt.duration) : "Stream"}
+                            </span>
+                          </div>
+                        </div>
+                        <span className="meld-alt-action">
+                          {isBusy
+                            ? "Pinning..."
+                            : isCurrent
+                              ? (alt.isPinned ? "Active · Pinned" : "Active")
+                              : alt.isPinned
+                                ? "Pinned"
+                                : "Use & Pin"}
+                        </span>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </section>
+          </div>,
+          document.body,
+        )}
       </div>
-      <div className="mobile-mini-player">
+      <div className={`mobile-mini-player layout-${miniPlayerLayout || "floating-pill"}`} data-mini-player-layout={miniPlayerLayout || "floating-pill"}>
         <div className="mini-player-progress" aria-hidden="true"><span style={{ width: `${progress * 100}%` }} /></div>
         <button
           type="button"

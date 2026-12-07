@@ -348,6 +348,72 @@ const getMusicBrainzArtists = async (query, limit = 12) => {
   return (data?.artists || []).map(mapMusicBrainzArtist);
 };
 
+const getCoverArtArchiveUrl = (releaseGroupId) => (
+  `https://coverartarchive.org/release-group/${encodeURIComponent(releaseGroupId)}/front-500`
+);
+
+const mapMusicBrainzReleaseGroup = (releaseGroup, artistName, artistId = "") => ({
+  id: `mb-${releaseGroup.id}`,
+  sourceId: String(releaseGroup.id || ""),
+  title: releaseGroup.title || "Untitled release",
+  artist: artistName || "Unknown Artist",
+  artistId,
+  image: getCoverArtArchiveUrl(releaseGroup.id),
+  releaseDate: releaseGroup["first-release-date"] || "",
+  releaseType: releaseGroup["primary-type"] || "Release",
+  source: "MusicBrainz",
+});
+
+const searchMusicBrainzReleaseGroups = async ({ artist = "", title = "", limit = 12 } = {}) => {
+  const artistName = String(artist || "").trim();
+  const releaseTitle = String(title || "").trim();
+  if (!artistName && !releaseTitle) return [];
+  const clauses = [];
+  if (releaseTitle) clauses.push(`releasegroup:"${releaseTitle.replace(/"/g, "")}"`);
+  if (artistName) clauses.push(`artist:"${artistName.replace(/"/g, "")}"`);
+  const params = new URLSearchParams({
+    query: clauses.join(" AND "),
+    fmt: "json",
+    limit: String(limit),
+  });
+  const data = await fetchMusicBrainzJson(`${MUSICBRAINZ_BASE}/release-group/?${params}`);
+  const groups = data?.["release-groups"] || [];
+  if (!artistName) return groups;
+  const normalizedArtist = normalize(artistName);
+  return groups.filter((group) => {
+    const credits = group["artist-credit"] || [];
+    if (!credits.length) return true;
+    return credits.some((credit) => {
+      const creditName = normalize(credit.name || credit.artist?.name || "");
+      return creditName && (
+        creditName === normalizedArtist
+        || creditName.includes(normalizedArtist)
+        || normalizedArtist.includes(creditName)
+      );
+    });
+  });
+};
+
+const enrichAlbumsWithCoverArt = async (albums, artistName, artistId = "") => {
+  const hasMissingCover = albums.some((album) => !album.image || album.image === PLACEHOLDER_IMAGE);
+  if (albums.length && !hasMissingCover) return albums;
+  const releaseGroups = await searchMusicBrainzReleaseGroups({ artist: artistName, limit: 20 });
+  if (!releaseGroups.length) return albums;
+  if (!albums.length) {
+    return releaseGroups.map((group) => mapMusicBrainzReleaseGroup(group, artistName, artistId));
+  }
+  const coverByTitle = new Map(
+    releaseGroups
+      .filter((group) => group.id && group.title)
+      .map((group) => [normalize(group.title), getCoverArtArchiveUrl(group.id)]),
+  );
+  return albums.map((album) => {
+    if (album.image && album.image !== PLACEHOLDER_IMAGE) return album;
+    const matchedCover = coverByTitle.get(normalize(album.title));
+    return matchedCover ? { ...album, image: matchedCover } : album;
+  });
+};
+
 const getMusicBrainzReleaseGroups = async (artistId) => {
   const releaseGroups = [];
   let offset = 0;
@@ -544,7 +610,11 @@ export const getAlbumDetails = async (album) => {
     if (match) return getAlbumDetails({ ...value, ...match });
   }
   let tracks = [];
+  let image = value.image || "";
   if (source === "mb" && sourceId) {
+    if (!image || image === PLACEHOLDER_IMAGE) {
+      image = getCoverArtArchiveUrl(sourceId);
+    }
     const query = [value.artist, value.title].filter(Boolean).join(" ");
     const matchingTracks = await getProviderTracks({ query, limit: 40 });
     const normalizedArtist = normalize(value.artist || "");
@@ -576,8 +646,21 @@ export const getAlbumDetails = async (album) => {
       tracks = (data?.data || []).map((track) => mapAudiusTrack(track, host)).filter((song) => song.url);
     }
   }
+  if ((!image || image === PLACEHOLDER_IMAGE) && value.title) {
+    const matchingGroups = await searchMusicBrainzReleaseGroups({
+      artist: value.artist || "",
+      title: value.title,
+      limit: 5,
+    });
+    const matchedGroup = matchingGroups.find((group) => (
+      normalize(group.title) === normalize(value.title)
+    )) || matchingGroups[0];
+    if (matchedGroup?.id) {
+      image = getCoverArtArchiveUrl(matchedGroup.id);
+    }
+  }
   if (tracks.length) upsertCatalogTracks(tracks);
-  return { ...value, tracks };
+  return { ...value, ...(image ? { image } : {}), tracks };
 };
 
 export const getFeaturedMusicians = async ({ limit = 40, filter = "All" } = {}) => combineById(
@@ -627,18 +710,9 @@ export const getMusicianProfile = async (musician) => {
         || normalizedArtist.includes(normalizedTrackArtist)
       );
     });
-    const albums = releaseGroupsData
-      .map((releaseGroup) => ({
-        id: `mb-${releaseGroup.id}`,
-        sourceId: String(releaseGroup.id || ""),
-        title: releaseGroup.title || "Untitled release",
-        artist: profile.name,
-        artistId: profile.id,
-        image: `https://coverartarchive.org/release-group/${encodeURIComponent(releaseGroup.id)}/front-500`,
-        releaseDate: releaseGroup["first-release-date"] || "",
-        releaseType: releaseGroup["primary-type"] || "Release",
-        source: "MusicBrainz",
-      }));
+    const albums = releaseGroupsData.length
+      ? releaseGroupsData.map((releaseGroup) => mapMusicBrainzReleaseGroup(releaseGroup, profile.name, profile.id))
+      : await enrichAlbumsWithCoverArt([], profile.name, profile.id);
     return {
       ...value,
       ...profile,
@@ -668,9 +742,15 @@ export const getMusicianProfile = async (musician) => {
     const tracks = (tracksData?.headers?.status === "success" ? tracksData.results || [] : [])
       .map(mapJamendoTrack).filter((song) => song.url);
     if (tracks.length) upsertCatalogTracks(tracks);
+    const rawAlbums = (albumsData?.results || []).map(mapJamendoAlbum);
+    const albums = await enrichAlbumsWithCoverArt(
+      rawAlbums,
+      value.name || tracks[0]?.artist || "",
+      value.id || "",
+    );
     return {
       ...value,
-      albums: (albumsData?.results || []).map(mapJamendoAlbum),
+      albums,
       tracks,
     };
   }
@@ -681,12 +761,19 @@ export const getMusicianProfile = async (musician) => {
       const data = await fetchJson(`${host}/v1/users/${encodeURIComponent(sourceId)}/tracks?${params}`);
       const tracks = (data?.data || []).map((track) => mapAudiusTrack(track, host)).filter((song) => song.url);
       if (tracks.length) upsertCatalogTracks(tracks);
-      return { ...value, tracks, albums: [] };
+      const albums = await enrichAlbumsWithCoverArt(
+        [],
+        value.name || tracks[0]?.artist || "",
+        value.id || "",
+      );
+      return { ...value, tracks, albums };
     }
   }
   const matchingArtists = await getAudiusArtists({ limit: 10, query: value.name || "" });
   const match = matchingArtists[0];
-  return match ? getMusicianProfile(match) : { ...value, albums: [], tracks: [] };
+  if (match) return getMusicianProfile(match);
+  const albums = value.name ? await enrichAlbumsWithCoverArt([], value.name, value.id || "") : [];
+  return { ...value, albums, tracks: [] };
 };
 
 const isPublicDomain = (metadata) => {
@@ -1409,13 +1496,230 @@ export const getTopCharts = async (language = "hindi", { page = 0, limit = 100 }
 export const getLanguageRadioStations = (language = "hindi") => {
   const key = catalogLanguage(language);
   const catalog = radioStationCatalog[key] || radioStationCatalog.all;
-  const languageLabel = key === "all" ? "" : key;
   return catalog.map((station) => ({
     ...station,
     id: `${key}-${station.id}`,
     language: key,
     image: PLACEHOLDER_IMAGE,
   }));
+};
+
+const RADIO_BROWSER_SERVERS = [
+  "https://de1.api.radio-browser.info",
+  "https://nl1.api.radio-browser.info",
+  "https://fr1.api.radio-browser.info",
+];
+
+const radioBrowserFilters = {
+  hindi: { tag: "hindi" },
+  telugu: { tag: "telugu" },
+  tamil: { tag: "tamil" },
+  punjabi: { tag: "punjabi" },
+  english: { language: "english", tag: "pop" },
+  electronic: { tag: "electronic" },
+  "hip-hop": { tag: "hiphop" },
+  all: { tag: "music" },
+};
+
+const isPlayableRadioStream = (station) => {
+  const url = String(station?.url_resolved || "").trim();
+  if (!/^https?:\/\//i.test(url)) return false;
+  try {
+    new URL(url);
+  } catch {
+    return false;
+  }
+  if (Number(station?.hls) === 1) return false;
+  if (/\.(pls|m3u|m3u8|asx|xspf)(\?|#|$)/i.test(url)) return false;
+  const codec = String(station?.codec || "").trim().toLowerCase();
+  if (!codec || codec === "unknown") return true;
+  return /^(mp3|aac|aac\+|ogg|opus|flac|vorbis|mpeg|mp4)/.test(codec);
+};
+
+const mapRadioBrowserStation = (station, language) => {
+  const tags = station.tags
+    ? station.tags.split(",").map((t) => t.trim()).filter(Boolean)
+    : [];
+  const tagSummary = tags.slice(0, 3).join(", ");
+  const title = station.name?.trim() || "Live Radio";
+  const bitrate = Number(station.bitrate) || 128;
+  const codec = station.codec || "MP3";
+  const favicon = String(station.favicon || "").trim();
+  return {
+    id: `rb-${station.stationuuid}`,
+    stationuuid: station.stationuuid,
+    title,
+    name: title,
+    artist: [station.country, station.language].filter(Boolean).join(" · ") || "Live Broadcast",
+    album: tagSummary || "Live Radio",
+    description: [
+      tagSummary,
+      station.bitrate ? `${station.bitrate}kbps ${station.codec || ""}`.trim() : "",
+    ].filter(Boolean).join(" • ") || "Live radio stream",
+    country: station.country || "",
+    language: station.language || language,
+    tags,
+    bitrate,
+    codec,
+    url: String(station.url_resolved || "").trim(),
+    image: /^https:\/\//i.test(favicon) ? favicon : PLACEHOLDER_IMAGE,
+    audioQuality: {
+      bitrate,
+      format: station.codec || "LIVE",
+      lossless: false,
+    },
+    source: "Live Radio",
+    isLive: true,
+    live: true,
+    streamType: "live",
+  };
+};
+
+export const getLiveRadioStations = async (language = "all") => {
+  const key = catalogLanguage(language || "all");
+  const filter = radioBrowserFilters[key] || { tag: key || "music" };
+  const params = new URLSearchParams({
+    hidebroken: "true",
+    order: "votes",
+    reverse: "true",
+    limit: "30",
+    ...filter,
+  });
+
+  const isHttpsContext = typeof window !== "undefined" && window.location?.protocol === "https:";
+  for (const server of RADIO_BROWSER_SERVERS) {
+    const data = await fetchJson(`${server}/json/stations/search?${params}`, 8000);
+    if (!Array.isArray(data) || !data.length) continue;
+    const playable = data.filter(isPlayableRadioStream);
+    const httpsStations = playable.filter((station) => /^https:\/\//i.test(String(station.url_resolved || "").trim()));
+    const preferred = httpsStations.length
+      ? httpsStations
+      : (isHttpsContext ? [] : playable);
+    if (preferred.length) {
+      return preferred.map((station) => mapRadioBrowserStation(station, key));
+    }
+  }
+
+  return getLanguageRadioStations(key).map((station) => ({
+    ...station,
+    title: station.title || station.name || "Live Radio",
+    source: "Live Radio",
+    isLive: Boolean(station.url),
+    live: Boolean(station.url),
+  }));
+};
+
+const LRCLIB_BASE = "https://lrclib.net/api";
+
+const parseLrcLines = (lrc = "") => {
+  if (!lrc || typeof lrc !== "string") return [];
+  const lines = [];
+  const timestampRegex = /\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]/g;
+  for (const rawLine of lrc.split(/\r?\n/)) {
+    const matches = [...rawLine.matchAll(timestampRegex)];
+    if (!matches.length) continue;
+    const text = rawLine.replace(timestampRegex, "").trim();
+    if (!text) continue;
+    for (const match of matches) {
+      const minutes = Number.parseInt(match[1], 10) || 0;
+      const seconds = Number.parseInt(match[2], 10) || 0;
+      const fracRaw = match[3] || "";
+      const frac = fracRaw
+        ? Number.parseInt(fracRaw, 10) / (10 ** fracRaw.length)
+        : 0;
+      lines.push({
+        time: Math.round((minutes * 60 + seconds + frac) * 1000) / 1000,
+        text,
+      });
+    }
+  }
+  return lines.sort((left, right) => left.time - right.time);
+};
+
+const parsePlainLyricsLines = (plain = "") => {
+  if (!plain || typeof plain !== "string") return [];
+  return plain
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((text) => ({ time: null, text }));
+};
+
+const fetchLyricsJson = async (url, signal, timeout = 8000) => {
+  if (signal?.aborted) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+  const onAbort = () => controller.abort();
+  signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    const response = await fetch(url, {
+      signal: controller.signal,
+      cache: "no-store",
+    });
+    if (response.status === 404 || !response.ok) return null;
+    return await response.json();
+  } catch (error) {
+    if (error?.name !== "AbortError") {
+      console.warn("Lyrics API request failed:", error);
+    }
+    return null;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  }
+};
+
+export const getSyncedLyrics = async (
+  { title = "", artist = "", album = "", duration = 0 } = {},
+  { signal } = {},
+) => {
+  const emptyResult = { syncedLines: [], plainLines: [], lines: [], isSynced: false };
+  const trackName = String(title || "").trim();
+  const artistName = String(artist || "").trim();
+  const albumName = String(album || "").trim();
+  const roundedDuration = Math.round(Number(duration) || 0);
+
+  if (!trackName && !artistName) return emptyResult;
+  if (signal?.aborted) return emptyResult;
+
+  let record = null;
+  const ignoreAlbum = !albumName || /^(single|internet archive|open music|live radio|unknown)$/i.test(albumName);
+  if (trackName && artistName) {
+    const params = new URLSearchParams({
+      track_name: trackName,
+      artist_name: artistName,
+    });
+    if (!ignoreAlbum) params.set("album_name", albumName);
+    if (roundedDuration > 0) params.set("duration", String(roundedDuration));
+    const direct = await fetchLyricsJson(`${LRCLIB_BASE}/get?${params}`, signal);
+    if (direct && (direct.syncedLyrics || direct.plainLyrics)) {
+      record = direct;
+    }
+  }
+
+  if (!record && !signal?.aborted) {
+    const searchQuery = [trackName, artistName].filter(Boolean).join(" ");
+    if (searchQuery) {
+      const results = await fetchLyricsJson(
+        `${LRCLIB_BASE}/search?q=${encodeURIComponent(searchQuery)}`,
+        signal,
+      );
+      if (Array.isArray(results)) {
+        record = results.find((item) => item?.syncedLyrics?.trim() || item?.plainLyrics?.trim()) || null;
+      }
+    }
+  }
+
+  if (!record) return emptyResult;
+
+  const syncedLines = parseLrcLines(record.syncedLyrics);
+  const plainLines = parsePlainLyricsLines(record.plainLyrics);
+  return {
+    syncedLines,
+    plainLines,
+    lines: syncedLines.length ? syncedLines : plainLines,
+    isSynced: syncedLines.length > 0,
+  };
 };
 
 export const getBestOfYear = async (year = 2026, language = "hindi") => {
@@ -1581,6 +1885,56 @@ export const searchSongs = (query, page = 0, limit = 200) => {
   const search = String(query || "").trim();
   if (!search) return Promise.resolve({ tracks: [], albums: [], musicians: [] });
   return searchDeepSongs({ query: search, page, limit });
+};
+
+export const searchStreamAlternatives = async (song, limitPerSource = 8) => {
+  const title = String(song?.title || "").trim();
+  const artist = String(song?.artist || "").trim();
+  const cleanArtist = /^(unknown artist|internet archive|various artists)$/i.test(artist) ? "" : artist;
+  const fullQuery = [title, cleanArtist].filter(Boolean).join(" ").trim();
+  if (!fullQuery) return [];
+
+  const [audius, jamendo, archive] = await Promise.allSettled([
+    getAudiusTracks({
+      endpoint: "/v1/tracks/search",
+      query: fullQuery,
+      limit: Math.max(limitPerSource, 12),
+      page: 0,
+    }),
+    getJamendoTracks({
+      search: fullQuery,
+      order: "popularity_total",
+      type: "single albumtrack",
+      limit: Math.max(limitPerSource, 15),
+      page: 0,
+    }),
+    getArchiveTracks({
+      query: `${fullQuery} AND mediatype:(audio) AND format:(MP3)`,
+      limit: Math.max(limitPerSource, 10),
+      page: 0,
+      sortBy: "downloads",
+    }),
+  ]);
+
+  const results = [
+    ...(audius.status === "fulfilled" ? audius.value : []),
+    ...(jamendo.status === "fulfilled" ? jamendo.value : []),
+    ...(archive.status === "fulfilled" ? archive.value : []),
+  ];
+
+  if (results.length < 3 && title && cleanArtist) {
+    const fallback = await Promise.allSettled([
+      getAudiusTracks({ endpoint: "/v1/tracks/search", query: title, limit: 8, page: 0 }),
+      getJamendoTracks({ search: title, order: "popularity_total", limit: 10, page: 0 }),
+    ]);
+    for (const entry of fallback) {
+      if (entry.status === "fulfilled" && Array.isArray(entry.value)) {
+        results.push(...entry.value);
+      }
+    }
+  }
+
+  return results.filter((track) => track?.url);
 };
 
 export const getTrending = (language = "hindi", { limit = 120, page = 0 } = {}) => (

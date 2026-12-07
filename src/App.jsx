@@ -13,6 +13,7 @@ import {
   InfiniteTrackSentinel,
   MusicianDetailModal,
   MusicianShelf,
+  formatSourceBadge,
 } from "./components/BrowseViews.jsx";
 import { useMusicStoreWithActions } from "./store";
 import { useAudio } from "./hooks/useAudio.js";
@@ -20,16 +21,23 @@ import {
   getArtistsByLanguage,
   getBestOfYear,
   getFeedDateKey,
-  getLanguageRadioStations,
+  getLiveRadioStations,
   searchSongs,
   getTopCharts,
 } from "./api.js";
 import { getTimeOfDayMood } from "./taste.js";
 import {
   cacheTrackForOffline,
+  getOfflineCacheStats,
   getOfflineTracks,
   subscribeOfflineCache,
 } from "./utils/offlineCache.js";
+import {
+  ACCENT_THEME_PRESETS,
+  CROSSFADE_OPTIONS,
+  MINI_PLAYER_LAYOUTS,
+  OFFLINE_LIMIT_OPTIONS,
+} from "./utils/meldEngine.js";
 
 const App = () => {
   // Theme state
@@ -60,6 +68,7 @@ const App = () => {
   const [languageArtists, setLanguageArtists] = React.useState([]);
   const [languageCharts, setLanguageCharts] = React.useState([]);
   const [radioStations, setRadioStations] = React.useState([]);
+  const [isRadioLoading, setIsRadioLoading] = React.useState(true);
   const [radioError, setRadioError] = React.useState("");
   const [bestOfYear, setBestOfYear] = React.useState([]);
   const [isCatalogLoading, setIsCatalogLoading] = React.useState(true);
@@ -67,6 +76,8 @@ const App = () => {
   const [remixError, setRemixError] = React.useState("");
   const [librarySection, setLibrarySection] = React.useState("liked");
   const [offlineSongs, setOfflineSongs] = React.useState([]);
+  const [offlineStats, setOfflineStats] = React.useState({ total: 0, pinned: 0, unpinned: 0 });
+  const [isSettingsOpen, setIsSettingsOpen] = React.useState(false);
   const feedDateRef = React.useRef(localStorage.getItem("nishu_feed_date"));
   const hiddenAtRef = React.useRef(null);
   const failedTrackIdsRef = React.useRef(new Set());
@@ -134,6 +145,11 @@ const App = () => {
     languageRefreshKey,
     freeMusicSongs,
     activeLanguage,
+    accentPreset,
+    miniPlayerLayout,
+    autoCacheLiked,
+    offlineStorageLimit,
+    crossfadeSeconds,
     playNext,
     playPrevious,
     togglePlayPause,
@@ -160,6 +176,12 @@ const App = () => {
     startRadioStation,
     startLanguageRemix,
     setTastePreferences,
+    setAccentPreset,
+    setMiniPlayerLayout,
+    setAutoCacheLiked,
+    setOfflineStorageLimit,
+    setCrossfadeSeconds,
+    clearUnpinnedOfflineCache,
   } = useMusicStoreWithActions();
 
   // Audio functionality
@@ -185,13 +207,27 @@ const App = () => {
 
   React.useEffect(() => {
     const root = document.documentElement;
-    const fallback = "29, 185, 84";
+    const fallback = "30, 215, 96";
+    const preset = ACCENT_THEME_PRESETS.find((entry) => entry.id === accentPreset);
+    const isDynamic = accentPreset === "dynamic" || !preset?.rgb;
+
+    root.setAttribute("data-accent-preset", accentPreset || "emerald");
+
+    if (!isDynamic) {
+      root.style.setProperty("--ambient-rgb", preset.rgb);
+      root.style.setProperty("--color-primary", preset.hex);
+      root.style.setProperty("--color-primary-hover", preset.hoverHex);
+      setAmbientRgb(preset.rgb);
+      return undefined;
+    }
+
     const image = new Image();
     let active = true;
     let animationFrame = 0;
     const applyColor = (rgb) => {
       if (!active) return;
-      const start = getComputedStyle(root).getPropertyValue("--ambient-rgb").split(",").map(Number);
+      const startRaw = getComputedStyle(root).getPropertyValue("--ambient-rgb").split(",").map(Number);
+      const start = startRaw.length === 3 && startRaw.every(Number.isFinite) ? startRaw : [30, 215, 96];
       const end = rgb.split(",").map(Number);
       const startedAt = performance.now();
       const animate = (now) => {
@@ -199,7 +235,10 @@ const App = () => {
         const progress = Math.min(1, (now - startedAt) / 650);
         const eased = 1 - ((1 - progress) ** 3);
         const color = start.map((channel, index) => Math.round(channel + ((end[index] || 0) - channel) * eased));
-        root.style.setProperty("--ambient-rgb", color.join(", "));
+        const rgbString = color.join(", ");
+        root.style.setProperty("--ambient-rgb", rgbString);
+        root.style.setProperty("--color-primary", `rgb(${rgbString})`);
+        root.style.setProperty("--color-primary-hover", `color-mix(in srgb, rgb(${rgbString}) 82%, white)`);
         if (progress < 1) animationFrame = requestAnimationFrame(animate);
         else setAmbientRgb(rgb);
       };
@@ -246,7 +285,11 @@ const App = () => {
       active = false;
       cancelAnimationFrame(animationFrame);
     };
-  }, [currentSong?.image]);
+  }, [currentSong?.image, accentPreset]);
+
+  React.useEffect(() => {
+    document.documentElement.setAttribute("data-mini-player-layout", miniPlayerLayout || "floating-pill");
+  }, [miniPlayerLayout]);
 
   // Apply theme
   React.useEffect(() => {
@@ -315,6 +358,9 @@ const App = () => {
       getOfflineTracks().then((songs) => {
         if (active) setOfflineSongs(songs);
       }).catch((error) => console.warn("Could not load offline library:", error));
+      getOfflineCacheStats().then((stats) => {
+        if (active) setOfflineStats(stats);
+      }).catch(() => undefined);
     };
     refreshOfflineTracks();
     const unsubscribe = subscribeOfflineCache(refreshOfflineTracks);
@@ -434,24 +480,43 @@ const App = () => {
 
   React.useEffect(() => {
     let active = true;
+    setIsRadioLoading(true);
+    setRadioError("");
+    getLiveRadioStations(activeLanguage)
+      .then((stations) => {
+        if (!active) return;
+        setRadioStations(Array.isArray(stations) ? stations : []);
+      })
+      .catch((error) => {
+        if (!active) return;
+        console.error("Could not load live radio stations:", error);
+        setRadioStations([]);
+      })
+      .finally(() => {
+        if (active) setIsRadioLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeLanguage, languageRefreshKey, feedRefreshKey]);
+
+  React.useEffect(() => {
+    let active = true;
     setIsCatalogLoading(true);
     Promise.all([
       getArtistsByLanguage(activeLanguage),
       getTopCharts(activeLanguage),
-      getLanguageRadioStations(activeLanguage),
       getBestOfYear(2026, activeLanguage),
-    ]).then(([artists, charts, stations, yearTracks]) => {
+    ]).then(([artists, charts, yearTracks]) => {
       if (!active) return;
       setLanguageArtists(Array.isArray(artists) ? artists : []);
       setLanguageCharts(Array.isArray(charts) ? charts : []);
-      setRadioStations(Array.isArray(stations) ? stations : []);
       setBestOfYear(Array.isArray(yearTracks) ? yearTracks : []);
     }).catch((error) => {
       if (!active) return;
       console.error("Could not load language catalog:", error);
       setLanguageArtists([]);
       setLanguageCharts([]);
-      setRadioStations([]);
       setBestOfYear([]);
     }).finally(() => {
       if (active) setIsCatalogLoading(false);
@@ -649,6 +714,11 @@ const App = () => {
   const handlePlayRadioStation = async (station) => {
     setRadioError("");
     try {
+      if (station?.url) {
+        const liveStations = radioStations.filter((s) => s.url);
+        playSong(station, liveStations.length ? liveStations : [station]);
+        return;
+      }
       const songs = station.songs?.length
         ? station.songs
         : await searchSongs(station.query || station.name || station.title, 0).then((res) => (
@@ -798,9 +868,10 @@ const App = () => {
         />
         <RadioStations
           stations={radioStations}
-          loading={isCatalogLoading}
+          loading={isRadioLoading}
           error={radioError}
           onSelect={handlePlayRadioStation}
+          onViewAll={() => setActiveNav("radio")}
         />
         <TrackCarousel
           title="Best of 2026"
@@ -853,6 +924,36 @@ const App = () => {
                 label="Load 100 More Tracks"
               />
             )}
+          </div>
+        );
+      }
+      case "radio": {
+        const languageLabel = activeLanguage === "all" ? "Global" : activeLanguage[0].toUpperCase() + activeLanguage.slice(1);
+        return (
+          <div className="page-content">
+            <div className="page-heading page-heading-row">
+              <div>
+                <p className="eyebrow">LIVE RADIO BROWSER · {languageLabel.toUpperCase()}</p>
+                <h1 className="section-title">Live Radio Stations</h1>
+              </div>
+              <button
+                type="button"
+                className="refresh-feed-button"
+                onClick={refreshHomeFeed}
+                disabled={isCatalogLoading}
+              >
+                <span aria-hidden="true">↻</span>
+                {isCatalogLoading ? "Refreshing..." : "Refresh Stations"}
+              </button>
+            </div>
+            <RadioStations
+              stations={radioStations}
+              loading={isRadioLoading}
+              error={radioError}
+              onSelect={handlePlayRadioStation}
+              title={`${languageLabel} Live Radio`}
+              subtitle="Direct live audio streams and language-tuned stations"
+            />
           </div>
         );
       }
@@ -1019,6 +1120,7 @@ const App = () => {
           setActiveNav={setActiveNav}
           collapsed={isSidebarCollapsed}
           onToggleCollapse={() => setIsSidebarCollapsed((collapsed) => !collapsed)}
+          onOpenSettings={() => setIsSettingsOpen(true)}
         />
       </div>
 
@@ -1034,6 +1136,7 @@ const App = () => {
           catalogPoolCount={catalogPoolCount}
           isPoolHydrating={isPoolHydrating}
           onOpenExplore={() => setActiveNav("explore")}
+          onOpenSettings={() => setIsSettingsOpen(true)}
         />
       </div>
 
@@ -1044,6 +1147,7 @@ const App = () => {
             ["explore", "All Songs"],
             ["latest", "Latest"],
             ["top-charts", "Charts"],
+            ["radio", "Live Radio"],
             ["musicians", "Musicians"],
             ["library", "Library"],
           ].map(([nav, label]) => (
@@ -1140,6 +1244,26 @@ const App = () => {
         </div>
       )}
 
+      {isSettingsOpen && (
+        <CustomizeSettingsModal
+          theme={theme}
+          onToggleTheme={toggleTheme}
+          accentPreset={accentPreset}
+          onSelectAccent={setAccentPreset}
+          miniPlayerLayout={miniPlayerLayout}
+          onSelectLayout={setMiniPlayerLayout}
+          autoCacheLiked={autoCacheLiked}
+          onToggleAutoCache={setAutoCacheLiked}
+          offlineStorageLimit={offlineStorageLimit}
+          onChangeOfflineLimit={setOfflineStorageLimit}
+          offlineStats={offlineStats}
+          onClearUnpinnedCache={clearUnpinnedOfflineCache}
+          crossfadeSeconds={crossfadeSeconds}
+          onChangeCrossfade={setCrossfadeSeconds}
+          onClose={() => setIsSettingsOpen(false)}
+        />
+      )}
+
       <div className="player-area">
         <PlayerBar
           activeNav={activeNav}
@@ -1152,6 +1276,7 @@ const App = () => {
           eqLabels={eqLabels}
           setEqBand={setEqBand}
           setEqPreset={setEqPreset}
+          onSeek={seek}
           onOpenMusician={openMusician}
           onOpenAlbum={openAlbum}
           ambientRgb={ambientRgb}
@@ -1348,7 +1473,10 @@ const TrackCarousel = ({
                 Album details
               </button>
             )}
-            <OfflinePinButton song={song} compact />
+            <div className="track-tile-footer">
+              <span className="song-source-badge source-license-pill">{formatSourceBadge(song)}</span>
+              <OfflinePinButton song={song} compact />
+            </div>
           </article>
         ))}
       </div>
@@ -1380,7 +1508,10 @@ const TopCharts = ({ songs, loading, onPlay, onPlayAll, onViewAll, onOpenMusicia
             <CoverImage src={song.image} alt="" loading="lazy" />
             <span className="chart-track">
               <button type="button" onClick={() => onPlay(song)}><strong>{song.title}</strong></button>
-              <button type="button" onClick={() => onOpenMusician?.({ id: song.artistId, name: song.artist, source: song.source })}><small>{song.artist}</small></button>
+              <span className="chart-track-sub">
+                <button type="button" onClick={() => onOpenMusician?.({ id: song.artistId, name: song.artist, source: song.source })}><small>{song.artist}</small></button>
+                <span className="song-source-badge source-license-pill">{formatSourceBadge(song)}</span>
+              </span>
             </span>
             <span className={`chart-movement ${song.rankMovement === "NEW" ? "new" : ""}`}>
               {song.rankMovement || song.movement || "NEW"}
@@ -1396,13 +1527,26 @@ const TopCharts = ({ songs, loading, onPlay, onPlayAll, onViewAll, onOpenMusicia
   </section>
 );
 
-const RadioStations = ({ stations, loading, error, onSelect }) => (
-  <section className="shelf-section radio-section" aria-label="Popular Radio">
+const RadioStations = ({
+  stations,
+  loading,
+  error,
+  onSelect,
+  onViewAll,
+  title = "Popular Radio",
+  subtitle = "Language-tuned live streams and stations that keep the music flowing",
+}) => (
+  <section className="shelf-section radio-section" aria-label={title}>
     <div className="shelf-heading">
       <div>
-        <h2>Popular Radio</h2>
-        <p>Language-tuned stations that keep the music flowing</p>
+        <h2>{title}</h2>
+        {subtitle && <p>{subtitle}</p>}
       </div>
+      {onViewAll && (
+        <div className="charts-actions">
+          <button type="button" className="text-link" onClick={onViewAll}>See all</button>
+        </div>
+      )}
     </div>
     {error ? (
       <div className="shelf-status" role="alert">{error}</div>
@@ -1410,21 +1554,42 @@ const RadioStations = ({ stations, loading, error, onSelect }) => (
       <div className="shelf-status" role="status">Finding stations for your language...</div>
     ) : stations.length ? (
       <div className="radio-grid">
-        {stations.map((station) => (
-          <button
-            type="button"
-            className="radio-card"
-            key={station.id || station.name || station.title}
-            onClick={() => onSelect(station)}
-          >
-            <span className="radio-card-icon" aria-hidden="true">◉</span>
-            <span className="radio-card-copy">
-              <strong>{station.name || station.title}</strong>
-              <small>{station.description || "Endless tracks selected for your station"}</small>
-            </span>
-            <span className="radio-play" aria-hidden="true">▶</span>
-          </button>
-        ))}
+        {stations.map((station) => {
+          const isLive = Boolean(station.isLive || station.url);
+          const tagText = Array.isArray(station.tags)
+            ? station.tags.slice(0, 2).join(", ")
+            : String(station.tags || "")
+              .split(",")
+              .map((tag) => tag.trim())
+              .filter(Boolean)
+              .slice(0, 2)
+              .join(", ");
+          const metaParts = [
+            station.country || station.countrycode,
+            station.bitrate ? `${station.bitrate} kbps` : "",
+            tagText,
+          ].filter(Boolean);
+          const metaLabel = metaParts.join(" • ") || station.description || "Endless tracks selected for your station";
+
+          return (
+            <button
+              type="button"
+              className={`radio-card${isLive ? " is-live" : ""}`}
+              key={station.id || station.url || station.name || station.title}
+              onClick={() => onSelect(station)}
+            >
+              <span className="radio-card-icon" aria-hidden="true">◉</span>
+              <span className="radio-card-copy">
+                <span className="radio-card-header">
+                  <strong>{station.name || station.title}</strong>
+                  {isLive && <span className="live-stream-badge">LIVE STREAM</span>}
+                </span>
+                <small className="radio-card-meta">{metaLabel}</small>
+              </span>
+              <span className="radio-play" aria-hidden="true">▶</span>
+            </button>
+          );
+        })}
       </div>
     ) : (
       <div className="shelf-status">Radio stations are updating.</div>
@@ -1529,8 +1694,8 @@ const SongListView = ({ title, subtitle, songs, loading = false, onPlay, onOpenM
                     onOpenAlbum({ id: song.albumId, title: song.album, artist: song.artist, artistId: song.artistId, image: song.image, source: song.source });
                   }}>{song.album}</button>}
                   <div className="song-meta-row">
-                    <span className="song-source-badge">
-                      {song.source || (song.local ? "Local" : "Open Music")}
+                    <span className="song-source-badge source-license-pill">
+                      {formatSourceBadge(song)}
                     </span>
                     {song.releaseDate && (
                       <span className="song-year-badge">
@@ -1546,6 +1711,253 @@ const SongListView = ({ title, subtitle, songs, loading = false, onPlay, onOpenM
         )}
         {footer}
       </div>
+    </div>
+  );
+};
+
+const CustomizeSettingsModal = ({
+  theme,
+  onToggleTheme,
+  accentPreset,
+  onSelectAccent,
+  miniPlayerLayout,
+  onSelectLayout,
+  autoCacheLiked,
+  onToggleAutoCache,
+  offlineStorageLimit,
+  onChangeOfflineLimit,
+  offlineStats,
+  onClearUnpinnedCache,
+  crossfadeSeconds,
+  onChangeCrossfade,
+  onClose,
+}) => {
+  const [cacheNotice, setCacheNotice] = React.useState("");
+  const [clearing, setClearing] = React.useState(false);
+
+  React.useEffect(() => {
+    const previousOverflow = document.body.style.overflow;
+    const handleKeyDown = (event) => {
+      if (event.key === "Escape") onClose();
+    };
+    document.body.style.overflow = "hidden";
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [onClose]);
+
+  const limitIndex = Math.max(0, OFFLINE_LIMIT_OPTIONS.indexOf(Number(offlineStorageLimit)));
+  const crossfadeIndex = Math.max(0, CROSSFADE_OPTIONS.indexOf(Number(crossfadeSeconds)));
+
+  const handleClearUnpinned = async () => {
+    if (clearing) return;
+    setClearing(true);
+    setCacheNotice("");
+    try {
+      const removed = await onClearUnpinnedCache();
+      setCacheNotice(
+        removed > 0
+          ? `Cleared ${removed} unpinned cached track${removed === 1 ? "" : "s"}.`
+          : "No unpinned cached tracks to clear.",
+      );
+    } catch {
+      setCacheNotice("Could not clear unpinned cache right now.");
+    } finally {
+      setClearing(false);
+    }
+  };
+
+  return (
+    <div className="meld-drawer-overlay" role="presentation" onClick={onClose}>
+      <section
+        className="meld-drawer meld-settings-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Meld Customization and Offline Settings"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <header className="meld-drawer-header">
+          <div>
+            <p className="eyebrow">MELD ENGINE STUDIO</p>
+            <h2>Customize &amp; Offline Settings</h2>
+            <p className="meld-drawer-sub">Personalize appearance, player dock, offline cache &amp; DJ crossfade</p>
+          </div>
+          <button
+            type="button"
+            className="meld-drawer-close"
+            onClick={onClose}
+            aria-label="Close Customize Settings"
+          >
+            ×
+          </button>
+        </header>
+
+        <div className="settings-sections">
+          <section className="settings-card">
+            <div className="settings-card-head">
+              <div>
+                <h3>Accent Theme Presets</h3>
+                <p>Pick a signature accent or auto-sync with album artwork</p>
+              </div>
+              <button type="button" className="settings-mode-pill" onClick={onToggleTheme}>
+                {theme === "dark" ? "🌙 Dark Mode" : "☀ Light Mode"}
+              </button>
+            </div>
+            <div className="accent-preset-grid" role="group" aria-label="Accent Theme Presets">
+              {ACCENT_THEME_PRESETS.map((preset) => {
+                const selected = accentPreset === preset.id;
+                return (
+                  <button
+                    type="button"
+                    key={preset.id}
+                    className={`accent-preset-chip${selected ? " active" : ""}`}
+                    aria-pressed={selected}
+                    onClick={() => onSelectAccent(preset.id)}
+                  >
+                    <span
+                      className={`accent-swatch${preset.id === "dynamic" ? " dynamic" : ""}`}
+                      style={preset.hex ? { backgroundColor: preset.hex } : undefined}
+                      aria-hidden="true"
+                    />
+                    <span className="accent-label">
+                      <strong>{preset.label}</strong>
+                      <small>{preset.hex || "Album Art RGB"}</small>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          <section className="settings-card">
+            <div className="settings-card-head">
+              <div>
+                <h3>Mini-Player Layout</h3>
+                <p>Switch how the player dock sits across desktop and mobile</p>
+              </div>
+            </div>
+            <div className="layout-preset-grid" role="group" aria-label="Mini-Player Layout">
+              {MINI_PLAYER_LAYOUTS.map((layout) => {
+                const selected = miniPlayerLayout === layout.id;
+                return (
+                  <button
+                    type="button"
+                    key={layout.id}
+                    className={`layout-preset-btn${selected ? " active" : ""}`}
+                    aria-pressed={selected}
+                    onClick={() => onSelectLayout(layout.id)}
+                  >
+                    <strong>{layout.label}</strong>
+                    <small>{layout.description}</small>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          <section className="settings-card">
+            <div className="settings-card-head">
+              <div>
+                <h3>Offline Storage &amp; Caching</h3>
+                <p>
+                  {offlineStats.pinned} pinned · {offlineStats.unpinned} unpinned cached
+                </p>
+              </div>
+            </div>
+            <label className="settings-toggle-row">
+              <span>
+                <strong>Auto-Cache Liked Songs</strong>
+                <small>Automatically download tracks offline when you tap the heart</small>
+              </span>
+              <input
+                type="checkbox"
+                checked={Boolean(autoCacheLiked)}
+                onChange={(event) => onToggleAutoCache(event.target.checked)}
+                aria-label="Auto-Cache Liked Songs"
+              />
+            </label>
+
+            <div className="settings-slider-block">
+              <div className="settings-slider-label">
+                <label htmlFor="offline-limit-slider">Offline Storage Limit</label>
+                <span className="settings-value-badge">{offlineStorageLimit} tracks</span>
+              </div>
+              <input
+                id="offline-limit-slider"
+                type="range"
+                min="0"
+                max={OFFLINE_LIMIT_OPTIONS.length - 1}
+                step="1"
+                value={limitIndex}
+                onChange={(event) => onChangeOfflineLimit(OFFLINE_LIMIT_OPTIONS[Number(event.target.value)] || 50)}
+                aria-label="Offline Storage Limit"
+              />
+              <div className="settings-tick-row">
+                {OFFLINE_LIMIT_OPTIONS.map((limit) => (
+                  <button
+                    type="button"
+                    key={limit}
+                    className={Number(offlineStorageLimit) === limit ? "active" : ""}
+                    onClick={() => onChangeOfflineLimit(limit)}
+                  >
+                    {limit} tracks
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="settings-cache-actions">
+              <button
+                type="button"
+                className="settings-danger-btn"
+                onClick={handleClearUnpinned}
+                disabled={clearing}
+              >
+                {clearing ? "Clearing..." : "Clear Unpinned Cache"}
+              </button>
+              {cacheNotice && <span className="settings-cache-notice" role="status">{cacheNotice}</span>}
+            </div>
+          </section>
+
+          <section className="settings-card">
+            <div className="settings-card-head">
+              <div>
+                <h3>Non-Stop DJ Crossfade</h3>
+                <p>Blend tracks smoothly at the end of every song</p>
+              </div>
+              <span className="settings-value-badge">
+                {crossfadeSeconds === 0 ? "0s Off" : `${crossfadeSeconds}s`}
+              </span>
+            </div>
+            <div className="settings-slider-block">
+              <input
+                id="dj-crossfade-slider"
+                type="range"
+                min="0"
+                max={CROSSFADE_OPTIONS.length - 1}
+                step="1"
+                value={crossfadeIndex}
+                onChange={(event) => onChangeCrossfade(CROSSFADE_OPTIONS[Number(event.target.value)] ?? 0)}
+                aria-label="Non-Stop DJ Crossfade"
+              />
+              <div className="settings-tick-row">
+                {CROSSFADE_OPTIONS.map((sec) => (
+                  <button
+                    type="button"
+                    key={sec}
+                    className={Number(crossfadeSeconds) === sec ? "active" : ""}
+                    onClick={() => onChangeCrossfade(sec)}
+                  >
+                    {sec === 0 ? "0s Off" : `${sec}s`}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </section>
+        </div>
+      </section>
     </div>
   );
 };

@@ -4,7 +4,37 @@ import { ERA_FILTERS } from "../utils/catalogPool.js";
 
 const EMPTY_ART = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 400 400'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop stop-color='%231c7c54'/%3E%3Cstop offset='1' stop-color='%23222438'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='400' height='400' fill='url(%23g)'/%3E%3Cpath d='M200 105v140a42 42 0 1 1-24-38V135l120-25v120a42 42 0 1 1-24-38V80z' fill='white' opacity='.72'/%3E%3C/svg%3E";
 
-export const CoverImage = ({ src, alt = "", className, ...props }) => {
+export const formatSourceBadge = (song) => {
+  const id = typeof song?.id === "string" ? song.id : "";
+  if (song?.isLive || song?.live || song?.streamType === "live" || song?.source === "Live Radio") {
+    return "Live Radio";
+  }
+  if (song?.source === "Jamendo" || id.startsWith("jam-")) {
+    return "Jamendo CC";
+  }
+  if (song?.source === "Internet Archive" || id.startsWith("ia-")) {
+    return "Internet Archive";
+  }
+  if (song?.source === "Audius" || id.startsWith("aud-")) {
+    return "Audius";
+  }
+  if (song?.local) {
+    return "Local";
+  }
+  return song?.source || "Open Audio";
+};
+
+const getCoverArtUrl = (item) => {
+  if (item?.image) return item.image;
+  const id = typeof item?.id === "string" ? item.id : "";
+  if (id.startsWith("mb-")) {
+    const mbid = item?.sourceId || id.slice(3);
+    if (mbid) return `https://coverartarchive.org/release-group/${encodeURIComponent(mbid)}/front-500`;
+  }
+  return "";
+};
+
+export const CoverImage = ({ src, alt = "", className, onError, ...props }) => {
   const [image, setImage] = React.useState(src || EMPTY_ART);
   React.useEffect(() => setImage(src || EMPTY_ART), [src]);
   return (
@@ -13,7 +43,10 @@ export const CoverImage = ({ src, alt = "", className, ...props }) => {
       className={className}
       src={image}
       alt={alt}
-      onError={() => setImage(EMPTY_ART)}
+      onError={(event) => {
+        setImage(EMPTY_ART);
+        onError?.(event);
+      }}
     />
   );
 };
@@ -110,19 +143,33 @@ export const AlbumDetailModal = ({ album, onClose, onOpenMusician, onPlay, curre
     return () => { active = false; };
   }, [album]);
   const tracks = details.tracks || [];
+  const rawCoverUrl = getCoverArtUrl(details) || getCoverArtUrl(album);
+  const [heroImage, setHeroImage] = React.useState(rawCoverUrl || EMPTY_ART);
+  React.useEffect(() => {
+    setHeroImage(rawCoverUrl || EMPTY_ART);
+  }, [rawCoverUrl]);
+  const albumTitle = details.title || album.title;
+  const albumArtist = details.artist || album.artist;
+  const albumSourceLabel = formatSourceBadge(details);
 
   return (
     <div className="detail-overlay" role="presentation" onClick={onClose}>
-      <section className="detail-dialog album-detail" role="dialog" aria-modal="true" aria-label={`${album.title} album details`} onClick={(event) => event.stopPropagation()}>
+      <section className="detail-dialog album-detail" role="dialog" aria-modal="true" aria-label={`${albumTitle} album details`} onClick={(event) => event.stopPropagation()}>
         <button type="button" className="detail-close" onClick={onClose} aria-label="Close album details">×</button>
-        <div className="detail-hero album-hero" style={{ "--detail-image": `url("${album.image || EMPTY_ART}")` }}>
-          <CoverImage src={album.image} alt="" className="detail-cover" />
+        <div className="detail-hero album-hero" style={{ "--detail-image": `url("${heroImage}")` }}>
+          <CoverImage
+            src={heroImage}
+            alt=""
+            className="detail-cover"
+            onError={() => setHeroImage(EMPTY_ART)}
+          />
           <div className="detail-hero-copy">
             <p className="eyebrow">ALBUM</p>
-            <h2>{album.title}</h2>
-            <button type="button" className="detail-link" onClick={() => onOpenMusician({ id: album.artistId, name: album.artist, source: album.source })}>{album.artist}</button>
-            <p>{displayYear(album.releaseDate)} · {album.source}</p>
+            <h2>{albumTitle}</h2>
+            <button type="button" className="detail-link" onClick={() => onOpenMusician({ id: details.artistId || album.artistId, name: albumArtist, source: details.source || album.source })}>{albumArtist}</button>
+            <p>{displayYear(details.releaseDate || album.releaseDate)} · {albumSourceLabel}</p>
             <span className="detail-quality">320kbps HQ</span>
+            <span className="detail-quality source-license-pill" style={{ marginLeft: 8 }}>{albumSourceLabel}</span>
           </div>
         </div>
         <div className="detail-actions">
@@ -135,7 +182,10 @@ export const AlbumDetailModal = ({ album, onClose, onOpenMusician, onPlay, curre
           {!loading && tracks.map((track, index) => (
             <button type="button" className={`detail-track-row album-track-row ${track.id === currentSongId ? "active" : ""}`} key={track.id} onClick={() => onPlay(tracks, track)}>
               <span>{track.id === currentSongId ? "♫" : index + 1}</span>
-              <span className="detail-track-title"><strong>{track.title}</strong><small>{track.artist}</small></span>
+              <span className="detail-track-title">
+                <strong>{track.title}</strong>
+                <small>{track.artist} · <span className="source-license-pill">{formatSourceBadge(track)}</span></small>
+              </span>
               <span className="track-quality-badge">{track.audioQuality?.bitrate ? `${track.audioQuality.bitrate}kbps` : track.audioQuality?.format || "Open"}</span>
               <span>{formatDuration(track.duration)}</span>
             </button>
@@ -166,6 +216,7 @@ export const MusicianDetailModal = ({ musician, onClose, onOpenAlbum, onPlay }) 
   }, [musician]);
   const tracks = profile.tracks || [];
   const albums = profile.albums || [];
+  const musicianSourceLabel = formatSourceBadge({ ...musician, ...profile });
 
   return (
     <div className="detail-overlay" role="presentation" onClick={onClose}>
@@ -176,7 +227,8 @@ export const MusicianDetailModal = ({ musician, onClose, onOpenAlbum, onPlay }) 
           <div>
             <p className="eyebrow">{profile.verified ? "VERIFIED ARTIST" : `${profile.source || musician.source || "INDEPENDENT"} ARTIST`}</p>
             <h2>{profile.name || musician.name}</h2>
-            <p>{[profile.artistType, profile.area, profile.source || musician.source || "Open music"].filter(Boolean).join(" · ")}</p>
+            <p>{[profile.artistType, profile.area, musicianSourceLabel].filter(Boolean).join(" · ")}</p>
+            <span className="song-source-badge source-license-pill">{musicianSourceLabel}</span>
             {profile.disambiguation && <p className="musician-disambiguation">{profile.disambiguation}</p>}
           </div>
         </div>
@@ -193,7 +245,12 @@ export const MusicianDetailModal = ({ musician, onClose, onOpenAlbum, onPlay }) 
           {loading && <p className="shelf-status" role="status">Loading artist profile...</p>}
           {!loading && tracks.slice(0, 5).map((track, index) => (
             <button type="button" className="detail-track-row" key={track.id} onClick={() => onPlay(tracks, track)}>
-              <span>{index + 1}</span><span className="detail-track-title"><strong>{track.title}</strong><small>{track.album}</small></span><span>{formatDuration(track.duration)}</span>
+              <span>{index + 1}</span>
+              <span className="detail-track-title">
+                <strong>{track.title}</strong>
+                <small>{track.album ? `${track.album} · ` : ""}<span className="source-license-pill">{formatSourceBadge(track)}</span></small>
+              </span>
+              <span>{formatDuration(track.duration)}</span>
             </button>
           ))}
           {!loading && !tracks.length && <p className="shelf-status">No popular tracks are available yet.</p>}
@@ -203,9 +260,9 @@ export const MusicianDetailModal = ({ musician, onClose, onOpenAlbum, onPlay }) 
           {albums.length ? <div className="entity-carousel profile-albums">
             {albums.map((album) => (
               <article className="album-card" key={album.id}>
-                <button type="button" className="entity-art-button" onClick={() => onOpenAlbum(album)} aria-label={`Open album ${album.title}`}><CoverImage src={album.image} alt="" loading="lazy" /></button>
+                <button type="button" className="entity-art-button" onClick={() => onOpenAlbum(album)} aria-label={`Open album ${album.title}`}><CoverImage src={getCoverArtUrl(album)} alt="" loading="lazy" /></button>
                 <button type="button" className="entity-title-link" onClick={() => onOpenAlbum(album)}>{album.title}</button>
-                <span className="entity-meta">{displayYear(album.releaseDate)}</span>
+                <span className="entity-meta">{displayYear(album.releaseDate)} · {formatSourceBadge(album)}</span>
               </article>
             ))}
           </div> : <p className="shelf-status">{loading ? "Loading discography..." : "No albums are available for this artist."}</p>}

@@ -9,6 +9,7 @@ import {
   EraFilterBar,
   InfiniteTrackSentinel,
   MusicianShelf,
+  formatSourceBadge,
 } from "./BrowseViews.jsx";
 import OfflinePinButton from "./OfflinePinButton.jsx";
 
@@ -235,8 +236,8 @@ const SearchArea = ({ searchQuery, onOpenAlbum, onOpenMusician }) => {
                   </button>
                 )}
                 <div className="song-meta-row">
-                  <span className="song-source-badge">
-                    {song.source || (song.id?.startsWith("jam-") ? "Jamendo" : "Open Audio")}
+                  <span className="song-source-badge source-license-pill">
+                    {formatSourceBadge(song)}
                   </span>
                   {song.releaseDate && (
                     <span className="song-year-badge">

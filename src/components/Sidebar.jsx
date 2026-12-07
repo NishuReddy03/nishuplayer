@@ -51,11 +51,33 @@ const HistoryIcon = ({ size = 24 }) => (
   </svg>
 );
 
+const RadioIcon = ({ size = 24 }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <circle cx="12" cy="12" r="2" />
+    <path d="M16.24 7.76a6 6 0 0 1 0 8.49m-8.48-.01a6 6 0 0 1 0-8.49m11.31-2.82a10 10 0 0 1 0 14.14m-14.14 0a10 10 0 0 1 0-14.14" />
+  </svg>
+);
+
+const SettingsIcon = ({ size = 21 }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <line x1="4" y1="21" x2="4" y2="14" />
+    <line x1="4" y1="10" x2="4" y2="3" />
+    <line x1="12" y1="21" x2="12" y2="12" />
+    <line x1="12" y1="8" x2="12" y2="3" />
+    <line x1="20" y1="21" x2="20" y2="16" />
+    <line x1="20" y1="12" x2="20" y2="3" />
+    <line x1="1" y1="14" x2="7" y2="14" />
+    <line x1="9" y1="8" x2="15" y2="8" />
+    <line x1="17" y1="16" x2="23" y2="16" />
+  </svg>
+);
+
 const Sidebar = ({
   activeNav,
   setActiveNav,
   collapsed = false,
   onToggleCollapse,
+  onOpenSettings,
 }) => {
   const handleNavClick = (nav) => {
     setActiveNav(nav);
@@ -63,6 +85,7 @@ const Sidebar = ({
   const navItems = [
     { id: "home", label: "Home", icon: HomeIcon },
     { id: "explore", label: "All Songs", icon: GlobeIcon },
+    { id: "radio", label: "Live Radio", icon: RadioIcon },
     { id: "new-releases", label: "New Releases", icon: PlusIcon },
     { id: "top-charts", label: "Charts", icon: GlobeIcon },
     { id: "musicians", label: "Musicians", icon: MusicIcon },
@@ -113,6 +136,18 @@ const Sidebar = ({
           ))}
         </ul>
       </div>
+      {onOpenSettings && (
+        <button
+          type="button"
+          className="nav-item sidebar-customize-btn"
+          onClick={onOpenSettings}
+          aria-label="Customize & Settings"
+          title="Customize theme, layout, offline & crossfade"
+        >
+          <SettingsIcon size={21} />
+          <span>Customize</span>
+        </button>
+      )}
       <a
         className="android-download-link"
         href="https://github.com/NishuReddy03/nishuplayer/releases/latest"
