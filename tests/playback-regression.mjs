@@ -259,9 +259,17 @@ async function run() {
         });
       }
 
-      // Mock iTunes Search (returns official 30s previews with playable WAV test stream in hermetic mode)
+      // Mock iTunes Search & Top Songs RSS (returns official 30s previews with playable WAV test stream in hermetic mode)
       if (url.includes("itunes.apple.com")) {
         const u = new URL(url);
+        if (u.pathname.includes("/rss/topsongs")) {
+          return route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            headers: { "Access-Control-Allow-Origin": "*" },
+            body: JSON.stringify({ feed: { entry: [] } }),
+          });
+        }
         const term = (u.searchParams.get("term") || "").toLowerCase();
         if (term.includes("xyznonexistenttrack999")) {
           return route.fulfill({ status: 200, contentType: "application/json", headers: { "Access-Control-Allow-Origin": "*" }, body: JSON.stringify({ results: [] }) });
@@ -487,11 +495,7 @@ async function run() {
     await page.waitForSelector('.song-card:has-text("Sahana Breeze")', { timeout: 6000 });
     const sahanaPinBtn = page.locator('.song-card:has-text("Sahana Breeze") .offline-pin-button');
     await sahanaPinBtn.click();
-    await page.waitForFunction(
-      () => document.querySelector('.song-card .offline-pin-button')?.getAttribute("aria-pressed") === "true",
-      null,
-      { timeout: 8000 },
-    );
+    await page.locator('.song-card:has-text("Sahana Breeze") .offline-pin-button[aria-pressed="true"]').waitFor({ timeout: 8000 });
 
     const cacheEntriesCount = await page.evaluate(async () => {
       const cache = await caches.open("nishu-offline-audio-v1");

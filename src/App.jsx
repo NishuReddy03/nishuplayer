@@ -491,11 +491,11 @@ const App = () => {
     }
   };
 
-  // Non-blocking startup background catalog hydration (populates 400+ Latest + Classic tracks)
+  // Non-blocking startup background catalog hydration (starts after initial Home shelves settle)
   React.useEffect(() => {
     const timer = window.setTimeout(() => {
       void startBackgroundPoolHydration(activeLanguage);
-    }, 50);
+    }, 2500);
     return () => window.clearTimeout(timer);
   }, [activeLanguage, startBackgroundPoolHydration]);
 
@@ -1025,6 +1025,7 @@ const App = () => {
         />
         <NewMusicTodaySection
           discoveryState={discoveryState}
+          fallbackTracks={latestReleases}
           isSyncing={isDiscoverySyncing}
           languageFilter={discoveryLanguageFilter}
           onChangeLanguage={setDiscoveryLanguageFilter}
@@ -2476,6 +2477,7 @@ const PLAYABILITY_LABELS = {
 const NewMusicTodaySection = ({
   discoveryState,
   isSyncing,
+  fallbackTracks = [],
   languageFilter,
   onChangeLanguage,
   onRefresh,
@@ -2483,10 +2485,11 @@ const NewMusicTodaySection = ({
   onAddToQueue,
   onOpenMusician,
 }) => {
-  const allDiscovered = [
+  const rawDiscovered = [
     ...(discoveryState?.newReleasesToday || []),
     ...(discoveryState?.recentlyReleased || []),
   ];
+  const allDiscovered = rawDiscovered.length ? rawDiscovered : fallbackTracks;
   const uniqueDiscovered = [...new Map(allDiscovered.map((t) => [t.id, t])).values()];
   const filtered = languageFilter === "all"
     ? uniqueDiscovered

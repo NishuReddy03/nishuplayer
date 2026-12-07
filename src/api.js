@@ -587,19 +587,134 @@ const parseProviderId = (id = "") => {
     : [String(id).slice(0, separator), String(id).slice(separator + 1)];
 };
 
+const CHART_FEED_CACHE_TTL_MS = 5 * 60 * 1000;
+const chartFeedCache = new Map();
+
+const upscaleChartArtwork = (artworkUrl) => {
+  if (!artworkUrl || typeof artworkUrl !== "string") return PLACEHOLDER_IMAGE;
+  return artworkUrl.replace(/\/\d+x\d+(bb)?(?=\.[^/?#]+|$)/gi, "/500x500$1");
+};
+
+const inferChartLanguage = (entry, fallback = "global") => {
+  const category = entry?.category?.attributes?.term || entry?.category?.attributes?.label || "";
+  const title = entry?.["im:name"]?.label || "";
+  const collection = entry?.["im:collection"]?.["im:name"]?.label || "";
+  const rights = entry?.rights?.label || "";
+  const haystack = `${category} ${title} ${collection} ${rights}`;
+  if (/\b(telugu|tollywood)\b/i.test(haystack)) return "telugu";
+  if (/\b(tamil|kollywood)\b/i.test(haystack)) return "tamil";
+  if (/\b(hindi|bollywood|hindustani)\b/i.test(haystack)) return "hindi";
+  if (/\b(kannada|sandalwood)\b/i.test(haystack)) return "kannada";
+  if (/\b(malayalam|mollywood)\b/i.test(haystack)) return "malayalam";
+  if (/\b(punjabi|bhangra)\b/i.test(haystack)) return "punjabi";
+  if (/\b(english|pop|rock|country|hip[- ]?hop|r&b)\b/i.test(haystack)) return "english";
+  return fallback || "global";
+};
+
+const mapItunesRssEntry = (entry, { language = "", rankIndex = 0 } = {}) => {
+  const trackId = entry?.id?.attributes?.["im:id"] || "";
+  if (!trackId) return null;
+  const links = Array.isArray(entry.link) ? entry.link : [entry.link].filter(Boolean);
+  const enclosure = links.find((item) => item?.attributes?.rel === "enclosure");
+  const alternate = links.find((item) => item?.attributes?.rel === "alternate");
+  const previewUrl = String(enclosure?.attributes?.href || "").trim();
+  const externalUrl = String(alternate?.attributes?.href || entry?.id?.label || "").trim();
+  const images = Array.isArray(entry["im:image"]) ? entry["im:image"] : [];
+  const rawImage = images[images.length - 1]?.label || images[0]?.label || "";
+  const durationMs = Number(enclosure?.["im:duration"]?.label || 30000);
+  const genre = entry?.category?.attributes?.term || entry?.category?.attributes?.label || "";
+  const playability = previewUrl ? "preview" : (externalUrl ? "external" : "unavailable");
+
+  return {
+    id: `itn-${trackId}`,
+    sourceId: String(trackId),
+    albumId: "",
+    artistId: "",
+    source: "iTunes Preview",
+    url: previewUrl,
+    isPreviewOnly: Boolean(previewUrl),
+    playability,
+    externalUrl,
+    isPlayable: Boolean(previewUrl),
+    chartRank: rankIndex + 1,
+    title: entry?.["im:name"]?.label || "Unknown Title",
+    artist: entry?.["im:artist"]?.label || "Unknown Artist",
+    album: entry?.["im:collection"]?.["im:name"]?.label || "Single",
+    releaseDate: entry?.["im:releaseDate"]?.label || "",
+    duration: Math.max(30, Math.round(durationMs / 1000)),
+    image: upscaleChartArtwork(rawImage),
+    tags: [genre].filter(Boolean),
+    language: language || inferChartLanguage(entry, "global"),
+    audioQuality: previewUrl
+      ? { bitrate: 256, format: "AAC Preview", lossless: false }
+      : { bitrate: 0, format: "", lossless: false },
+  };
+};
+
+export const getItunesChartFeed = async ({
+  country = "in",
+  genre = "",
+  limit = 40,
+  language = "",
+} = {}) => {
+  const resolvedLimit = Math.min(100, Math.max(1, Number(limit) || 40));
+  const cacheKey = `${country}:${genre}:${resolvedLimit}:${language}`;
+  const cached = chartFeedCache.get(cacheKey);
+  if (cached && (Date.now() - cached.ts) < CHART_FEED_CACHE_TTL_MS) {
+    return cached.tracks;
+  }
+
+  const genreSegment = genre ? `/genre=${encodeURIComponent(genre)}` : "";
+  const url = `https://itunes.apple.com/${encodeURIComponent(country)}/rss/topsongs/limit=${resolvedLimit}${genreSegment}/json`;
+  const data = await fetchJson(url, 8000);
+  const entries = Array.isArray(data?.feed?.entry) ? data.feed.entry : [];
+  const tracks = entries
+    .map((entry, idx) => mapItunesRssEntry(entry, { language, rankIndex: idx }))
+    .filter((track) => track && track.url);
+
+  if (tracks.length) {
+    chartFeedCache.set(cacheKey, { ts: Date.now(), tracks });
+  }
+  return tracks;
+};
+
+const withSoftDeadline = (promise, ms = 3200, fallback = []) => Promise.race([
+  promise.catch(() => fallback),
+  new Promise((resolve) => setTimeout(() => resolve(fallback), ms)),
+]);
+
 export const getLatestReleases = async ({ limit = 200, filter = "All", page = 0 } = {}) => {
   const selectedFilter = String(filter || "All").trim();
   const language = selectedFilter.toLowerCase();
   const isAll = language === "all";
   const isEnglish = language === "english";
   const targetCount = Math.min(80, limit);
-  const [weeklyAudius, latestJamendo, archiveLatest] = await Promise.all([
-    getAudiusTracks({
+  const chartAndDiscoveryPromises = page === 0
+    ? (isAll
+      ? [
+        getItunesChartFeed({ country: "in", genre: "1262", limit: 35 }),
+        getItunesChartFeed({ country: "in", limit: 35 }),
+        getItunesChartFeed({ country: "us", limit: 25 }),
+      ]
+      : isEnglish
+        ? [
+          getItunesChartFeed({ country: "us", limit: 40, language: "english" }),
+          getItunesDiscoveryTracks({ term: "new english pop hits 2025 2026", limit: 25, country: "US", language: "english" }),
+        ]
+        : [
+          getItunesDiscoveryTracks({ term: `${selectedFilter} latest movie songs 2025 2026`, limit: 25, country: "IN", language }),
+          getItunesDiscoveryTracks({ term: `${selectedFilter} new songs 2026`, limit: 25, country: "IN", language }),
+          getItunesChartFeed({ country: "in", genre: "1262", limit: 35 }),
+        ])
+    : [];
+
+  const [weeklyAudius, latestJamendo, archiveLatest, ...chartCollections] = await Promise.all([
+    withSoftDeadline(getAudiusTracks({
       endpoint: "/v1/tracks/trending",
       time: "week",
       limit: 100,
       page,
-    }),
+    }), 3800, []),
     getJamendoTracks({
       search: isAll || isEnglish ? "" : selectedFilter,
       fuzzytags: isAll || isEnglish ? [] : [selectedFilter],
@@ -609,14 +724,15 @@ export const getLatestReleases = async ({ limit = 200, filter = "All", page = 0 
       limit: 200,
       page,
     }),
-    getArchiveTracks({
+    withSoftDeadline(getArchiveTracks({
       query: isAll || isEnglish
         ? "mediatype:(audio) AND format:(MP3)"
         : archiveLanguageQuery(selectedFilter),
       limit: 24,
       page,
       newest: true,
-    }),
+    }), 2800, []),
+    ...chartAndDiscoveryPromises,
   ]);
   const matchesFilter = (song) => {
     const terms = languageQueries[language]?.matches || [language.replace(/-/g, " ")];
@@ -640,7 +756,7 @@ export const getLatestReleases = async ({ limit = 200, filter = "All", page = 0 
     return terms.some((term) => (` ${content} `).includes(` ${normalize(term)} `))
       || (languageCodes[language] || []).includes(languageCode);
   };
-  let songs = combineSongs([weeklyAudius, latestJamendo, archiveLatest], limit, language, true);
+  let songs = combineSongs([...chartCollections, weeklyAudius, latestJamendo, archiveLatest], limit, language, true);
   if (!isAll) songs = songs.filter(matchesFilter);
 
   if (!isAll && songs.length < 40) {
@@ -1032,27 +1148,36 @@ const relevanceScore = (song, language) => {
 };
 
 const combineSongs = (collections, limit = 400, language = "", newest = false) => {
-  const raw = collections.flat();
+  const raw = collections.flat().filter(Boolean);
   const fullFirst = [
-    ...raw.filter((song) => song && !song.isPreviewOnly && song.playability !== "preview"),
-    ...raw.filter((song) => song && (song.isPreviewOnly || song.playability === "preview")),
+    ...raw.filter((song) => !song.isPreviewOnly && song.playability !== "preview"),
+    ...raw.filter((song) => song.isPreviewOnly || song.playability === "preview"),
   ];
   const deduped = dedupeTracks(fullFirst);
   const ranked = deduped.map((song, index) => ({
     song,
     index,
     isPreview: Boolean(song.isPreviewOnly || song.playability === "preview"),
+    dateMs: Date.parse(song.releaseDate || "") || 0,
     score: relevanceScore(song, language),
   }));
   return ranked
     .sort((left, right) => {
-      if (left.isPreview !== right.isPreview) return Number(left.isPreview) - Number(right.isPreview);
       if (newest) {
-        const leftDate = Date.parse(left.song.releaseDate || "") || 0;
-        const rightDate = Date.parse(right.song.releaseDate || "") || 0;
-        if (leftDate !== rightDate) return rightDate - leftDate;
+        // Prioritize actual recent 2025/2026 releases (chart + stream) first so latest songs lead cleanly.
+        if (left.dateMs !== right.dateMs) return right.dateMs - left.dateMs;
+        if (left.isPreview !== right.isPreview) return Number(left.isPreview) - Number(right.isPreview);
+        return right.score - left.score || left.index - right.index;
       }
-      return right.score - left.score || left.index - right.index;
+      if (right.score !== left.score) return right.score - left.score;
+      const leftChartBoost = left.song.chartRank ? Math.max(0, 40 - left.song.chartRank) : 0;
+      const rightChartBoost = right.song.chartRank ? Math.max(0, 40 - right.song.chartRank) : 0;
+      if (leftChartBoost !== rightChartBoost) return rightChartBoost - leftChartBoost;
+      if (left.dateMs !== right.dateMs && (left.dateMs >= Date.parse("2025-01-01") || right.dateMs >= Date.parse("2025-01-01"))) {
+        return right.dateMs - left.dateMs;
+      }
+      if (left.isPreview !== right.isPreview) return Number(left.isPreview) - Number(right.isPreview);
+      return left.index - right.index;
     })
     .slice(0, limit)
     .map(({ song }) => song);
@@ -1067,6 +1192,13 @@ const archiveClassicLanguageQuery = (language) => (
 );
 
 const getWeeklyRiserRequests = ({ language = "", limit = 200, page = 0 } = {}) => [
+  ...(page === 0
+    ? [
+      getItunesChartFeed({ country: "in", genre: "1262", limit: 35 }),
+      getItunesChartFeed({ country: "in", limit: 35 }),
+      getItunesChartFeed({ country: "us", limit: 25 }),
+    ]
+    : []),
   getAudiusTracks({
     endpoint: "/v1/tracks/trending",
     time: "week",
@@ -1127,6 +1259,12 @@ const getLanguageTracks = async (language, { newest = false, limit = 160, page =
 
   const requests = languageKey === "english"
     ? [
+      ...(page === 0
+        ? [
+          getItunesChartFeed({ country: "us", limit: 35, language: "english" }),
+          getItunesDiscoveryTracks({ term: "english hits 2025 2026", media: "music", limit: 25, country: "US", language: "english" }),
+        ]
+        : []),
       getAudiusTracks({
         endpoint: "/v1/tracks/search",
         query: "english music",
@@ -1135,13 +1273,18 @@ const getLanguageTracks = async (language, { newest = false, limit = 160, page =
         page,
       }),
       getJamendoTracks({ language: "en", order, limit: 200, page, ...releaseOptions }),
-      ...(page === 0
-        ? [getItunesDiscoveryTracks({ term: "english hits", media: "music", limit: 25, country: "US", language: "english" })]
-        : []),
     ]
     : (() => {
       if (languageKey === "all") {
         return [
+          ...(page === 0
+            ? [
+              getItunesChartFeed({ country: "in", genre: "1262", limit: 35 }),
+              getItunesChartFeed({ country: "in", limit: 35 }),
+              getItunesChartFeed({ country: "us", limit: 25 }),
+              getItunesDiscoveryTracks({ term: "latest indian hits 2025 2026", media: "music", limit: 25, country: "IN", language: "global" }),
+            ]
+            : []),
           getJamendoTracks({ order, limit: 200, page, ...releaseOptions }),
           getAudiusTracks({
             endpoint: "/v1/tracks/search",
@@ -1150,13 +1293,28 @@ const getLanguageTracks = async (language, { newest = false, limit = 160, page =
             limit: 100,
             page,
           }),
-          ...(page === 0
-            ? [getItunesDiscoveryTracks({ term: "top songs", media: "music", limit: 25, country: "IN", language: "global" })]
-            : []),
         ];
       }
       const { search } = languageQueries[languageKey] || languageQueries.hindi;
       return [
+        ...(page === 0
+          ? [
+            getItunesDiscoveryTracks({
+              term: `${search} latest songs 2025 2026`,
+              media: "music",
+              limit: 25,
+              country: "IN",
+              language: languageKey,
+            }),
+            getItunesDiscoveryTracks({
+              term: `${search} songs`,
+              media: "music",
+              limit: 25,
+              country: "IN",
+              language: languageKey,
+            }),
+          ]
+          : []),
         getAudiusTracks({
           endpoint: "/v1/tracks/search",
           query: `${search} music`,
@@ -1174,15 +1332,6 @@ const getLanguageTracks = async (language, { newest = false, limit = 160, page =
         getJamendoTracks({ search, order, limit: 200, page, ...releaseOptions }),
         getJamendoTracks({ fuzzytags: [search, "indian"], order, limit: 200, page, ...releaseOptions }),
         getArchiveTracks({ query: archiveLanguageQuery(search), limit: 24, page, newest }),
-        ...(page === 0
-          ? [getItunesDiscoveryTracks({
-            term: `${search} songs`,
-            media: "music",
-            limit: 25,
-            country: "IN",
-            language: languageKey,
-          })]
-          : []),
       ];
     })();
 
@@ -2383,21 +2532,21 @@ const combineMultiSourceTracks = (collections, limit = 120, { languageHint = "",
 };
 
 const MULTI_SOURCE_ITUNES_QUERIES = {
-  telugu: [{ term: "telugu latest songs", country: "IN" }],
-  tamil: [{ term: "tamil latest songs", country: "IN" }],
-  hindi: [{ term: "hindi bollywood latest songs", country: "IN" }],
-  kannada: [{ term: "kannada latest songs", country: "IN" }],
-  malayalam: [{ term: "malayalam latest songs", country: "IN" }],
-  punjabi: [{ term: "punjabi latest songs", country: "IN" }],
-  english: [{ term: "english pop new releases", country: "US" }],
+  telugu: [{ term: "telugu latest movie songs 2025 2026", country: "IN" }, { term: "telugu latest songs", country: "IN" }],
+  tamil: [{ term: "tamil latest movie songs 2025 2026", country: "IN" }, { term: "tamil latest songs", country: "IN" }],
+  hindi: [{ term: "hindi bollywood latest songs 2025 2026", country: "IN" }, { term: "hindi bollywood latest songs", country: "IN" }],
+  kannada: [{ term: "kannada latest songs 2025 2026", country: "IN" }],
+  malayalam: [{ term: "malayalam latest songs 2025 2026", country: "IN" }],
+  punjabi: [{ term: "punjabi latest songs 2025 2026", country: "IN" }],
+  english: [{ term: "english pop hits 2025 2026", country: "US" }],
   all: [
-    { term: "latest indian songs", country: "IN" },
-    { term: "new music releases", country: "US" },
+    { term: "latest indian songs 2025 2026", country: "IN" },
+    { term: "new pop music hits 2026", country: "US" },
   ],
 };
 
 /**
- * Fetches daily/recent releases across Audius, Jamendo, Internet Archive, and iTunes Search API,
+ * Fetches daily/recent releases across Audius, Jamendo, Internet Archive, and iTunes Charts/Search API,
  * clearly distinguishing "full" vs "preview" vs "external" tracks.
  */
 export const getMultiSourceNewReleases = async ({ language = "all", limit = 120 } = {}) => {
@@ -2406,9 +2555,27 @@ export const getMultiSourceNewReleases = async ({ language = "all", limit = 120 
   const isEnglish = languageKey === "english";
   const searchTerm = isAll ? "" : (languageQueries[languageKey]?.search || languageKey);
   const itunesSpecs = MULTI_SOURCE_ITUNES_QUERIES[languageKey]
-    || [{ term: `${searchTerm} latest songs`, country: "IN" }];
+    || [{ term: `${searchTerm} latest songs 2025 2026`, country: "IN" }];
+
+  const chartFeeds = isAll
+    ? [
+      getItunesChartFeed({ country: "in", genre: "1262", limit: 35 }),
+      getItunesChartFeed({ country: "in", limit: 35 }),
+      getItunesChartFeed({ country: "us", limit: 25 }),
+    ]
+    : isEnglish
+      ? [getItunesChartFeed({ country: "us", limit: 30, language: "english" })]
+      : [getItunesChartFeed({ country: "in", genre: "1262", limit: 25 })];
 
   const providerRequests = [
+    ...chartFeeds,
+    ...itunesSpecs.map((spec) => getItunesDiscoveryTracks({
+      term: spec.term,
+      media: "music",
+      limit: 25,
+      country: spec.country,
+      language: isAll ? "" : languageKey,
+    })),
     getAudiusTracks({
       endpoint: isAll ? "/v1/tracks/trending" : "/v1/tracks/search",
       query: isAll ? "" : `${searchTerm} music`,
@@ -2427,21 +2594,14 @@ export const getMultiSourceNewReleases = async ({ language = "all", limit = 120 
       type: "single albumtrack",
       limit: 120,
     }),
-    getArchiveTracks({
+    withSoftDeadline(getArchiveTracks({
       query: isAll || isEnglish
         ? "mediatype:(audio) AND format:(MP3)"
         : archiveLanguageQuery(searchTerm),
       limit: 16,
       newest: true,
       sortBy: "publicdate",
-    }),
-    ...itunesSpecs.map((spec) => getItunesDiscoveryTracks({
-      term: spec.term,
-      media: "music",
-      limit: 25,
-      country: spec.country,
-      language: isAll ? "" : languageKey,
-    })),
+    }), 2800, []),
   ];
 
   const settled = await Promise.allSettled(providerRequests);

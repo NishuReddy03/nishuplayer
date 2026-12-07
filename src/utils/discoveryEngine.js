@@ -13,6 +13,7 @@ import {
 
 export const DISCOVERY_PREFS_STORAGE_KEY = "nishu_discovery_preferences_v1";
 export const DISCOVERY_CACHE_STORAGE_KEY = "nishu_discovery_cache_v1";
+export const DISCOVERY_CACHE_VERSION = 2;
 export const SYNC_INTERVAL_MS = 30 * 60 * 1000;
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -210,7 +211,7 @@ export const setDiscoveryPreferences = ({
  */
 export const getCachedDiscoveryState = () => {
   const saved = readLocalJson(DISCOVERY_CACHE_STORAGE_KEY, null);
-  if (!saved || Array.isArray(saved)) {
+  if (!saved || Array.isArray(saved) || saved.version !== DISCOVERY_CACHE_VERSION) {
     return {
       ...EMPTY_CACHE_STATE,
       movieCollections: {},
@@ -700,10 +701,6 @@ export const syncDailyReleases = async ({ languages, force = false } = {}) => {
     : prefs.languages;
   const cached = getCachedDiscoveryState();
 
-  if (typeof navigator !== "undefined" && navigator.onLine === false) {
-    return cached;
-  }
-
   const now = Date.now();
   const hasCachedContent = cached.recentlyReleased.length > 0 || cached.movieSoundtracks.length > 0;
   const syncedRecently = cached.lastSyncAt && (now - cached.lastSyncAt) < SYNC_INTERVAL_MS;
@@ -764,7 +761,11 @@ export const syncDailyReleases = async ({ languages, force = false } = {}) => {
     }
 
     const playableTracks = allDiscoveredTracks.filter((track) => isPlayableTrack(track));
-    const newReleasesToday = playableTracks.filter((track) => track.isNewToday).slice(0, 60);
+    const freshToday = playableTracks.filter((track) => track.isNewToday);
+    const newReleasesToday = (freshToday.length >= 12
+      ? freshToday
+      : playableTracks
+    ).slice(0, 60);
     const recentlyReleased = playableTracks.slice(0, 80);
 
     const movieSoundtracks = groupMovieSoundtracks(allSoundtrackTracks, "all").slice(0, 40);
@@ -805,6 +806,7 @@ export const syncDailyReleases = async ({ languages, force = false } = {}) => {
     });
 
     const snapshot = {
+      version: DISCOVERY_CACHE_VERSION,
       lastSyncAt: syncStartedAt,
       lastSyncLanguages: targetLanguages,
       newReleasesToday,
