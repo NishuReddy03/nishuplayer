@@ -477,3 +477,242 @@ export const findAlternativeStreams = async (song) => {
 
   return filtered.slice(0, 24);
 };
+
+const SMART_MIX_LIMIT = 25;
+const REDISCOVER_RECENT_WINDOW_MS = 30 * 60 * 1000;
+
+const isValidSmartMixArtwork = (image) => Boolean(
+  image && !String(image).startsWith("data:image/svg+xml"),
+);
+
+const pickSmartMixArtwork = (tracks = []) => {
+  const match = tracks.find((track) => isValidSmartMixArtwork(track?.image));
+  return match?.image || "";
+};
+
+const toPositiveTimestamp = (value) => {
+  if (value === null || value === undefined || value === "" || typeof value === "boolean") return null;
+  const num = Number(value);
+  return Number.isFinite(num) && num > 0 ? num : null;
+};
+
+const toNonNegativeCount = (value) => {
+  if (value === null || value === undefined || value === "" || typeof value === "boolean") return 0;
+  const num = Number(value);
+  return Number.isFinite(num) ? Math.max(0, num) : 0;
+};
+
+const hashSeededValue = (text, seed = 0) => {
+  const input = `${seed}::${String(text || "")}`;
+  let hash = 2166136261;
+  for (let index = 0; index < input.length; index += 1) {
+    hash ^= input.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0) / 4294967296;
+};
+
+const mergeMixTrackMetadata = (existingTrack, incomingTrack) => {
+  const existingHasArt = isValidSmartMixArtwork(existingTrack?.image);
+  const incomingHasArt = isValidSmartMixArtwork(incomingTrack?.image);
+  const preferIncoming = incomingHasArt && !existingHasArt;
+  const base = preferIncoming ? incomingTrack : existingTrack;
+  const secondary = preferIncoming ? existingTrack : incomingTrack;
+  return {
+    ...secondary,
+    ...base,
+    id: existingTrack.id,
+    image: existingHasArt
+      ? existingTrack.image
+      : (incomingHasArt ? incomingTrack.image : (base.image || secondary.image || "")),
+    releaseDate: base.releaseDate || secondary.releaseDate || "",
+  };
+};
+
+/**
+ * Compute zero-network Smart Mixes locally from IndexedDB catalog pool,
+ * favorites, listening history, and offline cache membership.
+ */
+export const generateSmartMixes = ({
+  catalogTracks = [],
+  favoriteSongs = [],
+  history = [],
+  offlineTrackIds = new Set(),
+  shuffleSeed = 0,
+} = {}) => {
+  const now = Date.now();
+  const offlineSet = offlineTrackIds instanceof Set
+    ? offlineTrackIds
+    : new Set(Array.isArray(offlineTrackIds) ? offlineTrackIds : []);
+
+  const entriesByKey = new Map();
+  const keyById = new Map();
+
+  const ingestTrack = (raw, { isFavorite = false, historyIdx = -1 } = {}) => {
+    if (!raw?.id || !raw?.url) return;
+    const dedupeKey = getTrackDedupeKey(raw) || `id:${raw.id}`;
+    const resolvedKey = keyById.get(raw.id) || (entriesByKey.has(dedupeKey) ? dedupeKey : dedupeKey);
+
+    const rawPlayCount = toNonNegativeCount(raw.playCount);
+    const rawLastPlayedAt = toPositiveTimestamp(raw.lastPlayedAt);
+    const rawHistoryPlayedAt = toPositiveTimestamp(raw.playedAt);
+    const rawAddedAt = toPositiveTimestamp(raw.addedAt) ?? toPositiveTimestamp(raw.updatedAt);
+
+    const existing = entriesByKey.get(resolvedKey);
+    if (existing) {
+      existing.track = mergeMixTrackMetadata(existing.track, raw);
+      existing.playCount = Math.max(existing.playCount, rawPlayCount);
+      existing.lastPlayedAt = Math.max(existing.lastPlayedAt || 0, rawLastPlayedAt || 0) || null;
+      existing.historyPlayedAt = Math.max(existing.historyPlayedAt || 0, rawHistoryPlayedAt || 0) || null;
+      if (rawAddedAt !== null) {
+        existing.addedAt = existing.addedAt !== null ? Math.min(existing.addedAt, rawAddedAt) : rawAddedAt;
+      }
+      existing.isFavorite = existing.isFavorite || isFavorite;
+      if (historyIdx >= 0) {
+        existing.inHistory = true;
+        existing.minHistoryIdx = existing.minHistoryIdx >= 0
+          ? Math.min(existing.minHistoryIdx, historyIdx)
+          : historyIdx;
+      }
+      existing.isOffline = existing.isOffline || offlineSet.has(raw.id);
+      keyById.set(raw.id, resolvedKey);
+      return;
+    }
+
+    const entry = {
+      key: resolvedKey,
+      track: { ...raw },
+      playCount: rawPlayCount,
+      lastPlayedAt: rawLastPlayedAt,
+      historyPlayedAt: rawHistoryPlayedAt,
+      addedAt: rawAddedAt ?? now,
+      isFavorite,
+      inHistory: historyIdx >= 0,
+      minHistoryIdx: historyIdx,
+      isOffline: offlineSet.has(raw.id),
+      effectiveLastPlayedAt: null,
+    };
+    entriesByKey.set(resolvedKey, entry);
+    keyById.set(raw.id, resolvedKey);
+  };
+
+  if (Array.isArray(catalogTracks)) {
+    for (const track of catalogTracks) ingestTrack(track);
+  }
+  if (Array.isArray(favoriteSongs)) {
+    for (const track of favoriteSongs) ingestTrack(track, { isFavorite: true });
+  }
+  if (Array.isArray(history)) {
+    for (let index = 0; index < history.length; index += 1) {
+      ingestTrack(history[index], { historyIdx: index });
+    }
+  }
+
+  const allEntries = [];
+  for (const entry of entriesByKey.values()) {
+    entry.track = {
+      ...entry.track,
+      playCount: entry.playCount,
+      lastPlayedAt: entry.lastPlayedAt,
+      addedAt: entry.addedAt,
+    };
+    entry.effectiveLastPlayedAt = entry.lastPlayedAt ?? entry.historyPlayedAt ?? null;
+    allEntries.push(entry);
+  }
+
+  // 1. On Repeat: songs with playCount > 0 ranked by playCount desc, then lastPlayedAt desc
+  const onRepeatTracks = allEntries
+    .filter((entry) => entry.playCount > 0)
+    .sort((left, right) => (
+      (right.playCount - left.playCount)
+      || ((right.lastPlayedAt || 0) - (left.lastPlayedAt || 0))
+      || ((Number(right.track.updatedAt) || 0) - (Number(left.track.updatedAt) || 0))
+    ))
+    .slice(0, SMART_MIX_LIMIT)
+    .map((entry) => entry.track);
+
+  // 2. Rediscover: liked or previously played tracks not played very recently
+  const eligibleRediscover = allEntries.filter(
+    (entry) => entry.isFavorite || entry.playCount > 0 || entry.inHistory,
+  );
+  const recentPlayedSorted = eligibleRediscover
+    .filter((entry) => entry.effectiveLastPlayedAt !== null || entry.inHistory)
+    .sort((left, right) => {
+      const tsDiff = (right.effectiveLastPlayedAt || 0) - (left.effectiveLastPlayedAt || 0);
+      if (tsDiff !== 0) return tsDiff;
+      const leftHist = left.minHistoryIdx >= 0 ? left.minHistoryIdx : Infinity;
+      const rightHist = right.minHistoryIdx >= 0 ? right.minHistoryIdx : Infinity;
+      return leftHist - rightHist;
+    });
+
+  const mostRecentKey = recentPlayedSorted[0]?.key || null;
+  const top3RecentKeys = new Set(recentPlayedSorted.slice(0, 3).map((entry) => entry.key));
+
+  let rediscoverCandidates = eligibleRediscover.filter((entry) => (
+    !top3RecentKeys.has(entry.key)
+    && (entry.effectiveLastPlayedAt === null || (now - entry.effectiveLastPlayedAt) > REDISCOVER_RECENT_WINDOW_MS)
+  ));
+  if (!rediscoverCandidates.length) {
+    rediscoverCandidates = eligibleRediscover.filter((entry) => !top3RecentKeys.has(entry.key));
+  }
+  if (!rediscoverCandidates.length && eligibleRediscover.length > 1) {
+    rediscoverCandidates = eligibleRediscover.filter((entry) => entry.key !== mostRecentKey);
+  }
+
+  const rediscoverTracks = rediscoverCandidates
+    .sort((left, right) => (
+      (Number(right.isFavorite) - Number(left.isFavorite))
+      || ((left.effectiveLastPlayedAt || 0) - (right.effectiveLastPlayedAt || 0))
+      || ((left.addedAt || 0) - (right.addedAt || 0))
+    ))
+    .slice(0, SMART_MIX_LIMIT)
+    .map((entry) => entry.track);
+
+  // 3. Unheard Gems: 0-play tracks excluding recent history, preferring cached & artwork, deterministically shuffled
+  const unheardTracks = allEntries
+    .filter((entry) => entry.playCount === 0 && !entry.inHistory)
+    .map((entry) => ({
+      entry,
+      priority: (entry.isOffline ? 2 : 0) + (isValidSmartMixArtwork(entry.track.image) ? 1 : 0),
+      seedRank: hashSeededValue(entry.track.id, shuffleSeed),
+    }))
+    .sort((left, right) => (right.priority - left.priority) || (left.seedRank - right.seedRank))
+    .slice(0, SMART_MIX_LIMIT)
+    .map((item) => item.entry.track);
+
+  return [
+    {
+      id: "on-repeat",
+      title: "On Repeat",
+      subtitle: "Your most-played tracks",
+      description: "Ranked by your listening frequency and recent replays — generated 100% locally.",
+      badge: "Most Played",
+      tracks: onRepeatTracks,
+      count: onRepeatTracks.length,
+      artwork: pickSmartMixArtwork(onRepeatTracks),
+      emptyMessage: "Play a few tracks to unlock your On Repeat mix.",
+    },
+    {
+      id: "rediscover",
+      title: "Rediscover",
+      subtitle: "Liked & forgotten favorites",
+      description: "Favorites and past plays you haven't spun recently.",
+      badge: "Throwback",
+      tracks: rediscoverTracks,
+      count: rediscoverTracks.length,
+      artwork: pickSmartMixArtwork(rediscoverTracks),
+      emptyMessage: "Like tracks or build listening history to unlock Rediscover.",
+    },
+    {
+      id: "unheard-gems",
+      title: "Unheard Gems",
+      subtitle: "Fresh picks from your pool",
+      description: "Zero-play tracks waiting in your offline & cached catalog.",
+      badge: "0 Plays",
+      tracks: unheardTracks,
+      count: unheardTracks.length,
+      artwork: pickSmartMixArtwork(unheardTracks),
+      emptyMessage: "Browse or explore genres to discover Unheard Gems.",
+    },
+  ];
+};

@@ -87,6 +87,7 @@ const Sidebar = ({
     { id: "explore", label: "All Songs", icon: GlobeIcon },
     { id: "radio", label: "Live Radio", icon: RadioIcon },
     { id: "new-releases", label: "New Releases", icon: PlusIcon },
+    { id: "movie-music", label: "Movie Music", icon: MusicIcon },
     { id: "top-charts", label: "Charts", icon: GlobeIcon },
     { id: "musicians", label: "Musicians", icon: MusicIcon },
     { id: "liked", label: "Liked Songs", icon: HeartIcon },

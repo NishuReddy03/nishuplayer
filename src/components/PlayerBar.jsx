@@ -162,6 +162,13 @@ const PlayerBar = ({
   eqLabels = [],
   setEqBand,
   setEqPreset,
+  tempoPreset = "original",
+  tempoPresets = [],
+  setTempoPreset,
+  dspBypass = false,
+  setDspBypass,
+  stallRecoveryState = { status: "idle", message: "", attempts: 0 },
+  retryCurrentTrack,
   onSeek,
   onOpenMusician,
   onOpenAlbum,
@@ -611,6 +618,23 @@ const PlayerBar = ({
                   LIVE STREAM{hasExplicitDj ? ` · ${djLabel}` : ""}
                 </span>
               )}
+              {stallRecoveryState?.status && stallRecoveryState.status !== "idle" && (
+                <span
+                  className={`stall-recovery-badge status-${stallRecoveryState.status}`}
+                  role="status"
+                >
+                  <span>{stallRecoveryState.message || "Recovering stream..."}</span>
+                  {stallRecoveryState.status === "failed" && retryCurrentTrack && (
+                    <button
+                      type="button"
+                      className="stall-retry-btn"
+                      onClick={retryCurrentTrack}
+                    >
+                      Retry
+                    </button>
+                  )}
+                </span>
+              )}
             </div>
             <button
               className="heart-btn"
@@ -753,15 +777,48 @@ const PlayerBar = ({
         <div className="eq-container">
           <button
             type="button"
-            className={`util-btn studio-tool-btn ${isEqOpen ? "active" : ""}`}
+            className={`util-btn studio-tool-btn ${isEqOpen || tempoPreset !== "original" ? "active" : ""}`}
             onClick={() => setIsEqOpen((open) => !open)}
             aria-expanded={isEqOpen}
-            aria-label="Equalizer presets and bands"
+            aria-label="Equalizer and Vibe / Tempo DSP"
           >
-            EQ
+            {tempoPreset && tempoPreset !== "original"
+              ? `EQ · ${(tempoPresets.find((p) => p.id === tempoPreset)?.label || tempoPreset).split(" ")[0]}`
+              : "EQ & Vibe"}
           </button>
           {isEqOpen && (
             <div className="eq-popover studio-eq-popover">
+              {tempoPresets.length > 0 && setTempoPreset && (
+                <div className="tempo-dsp-section">
+                  <div className="tempo-dsp-header">
+                    <span>Vibe / Tempo</span>
+                    {setDspBypass && (
+                      <button
+                        type="button"
+                        className={`dsp-bypass-btn${dspBypass ? " bypassed" : ""}`}
+                        onClick={() => setDspBypass(!dspBypass)}
+                        aria-pressed={dspBypass}
+                      >
+                        {dspBypass ? "FX Bypassed" : "FX Active"}
+                      </button>
+                    )}
+                  </div>
+                  <div className="tempo-preset-grid" role="group" aria-label="Vibe and Tempo DSP presets">
+                    {tempoPresets.map((preset) => (
+                      <button
+                        type="button"
+                        key={preset.id}
+                        className={`tempo-preset-btn${tempoPreset === preset.id ? " active" : ""}`}
+                        aria-pressed={tempoPreset === preset.id}
+                        onClick={() => setTempoPreset(preset.id)}
+                      >
+                        <strong>{preset.label}</strong>
+                        <small>{preset.rate.toFixed(2)}x</small>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
               <label className="eq-preset-label">
                 Preset
                 <select value={eqPreset} onChange={(event) => setEqPreset(event.target.value)}>
@@ -988,6 +1045,16 @@ const PlayerBar = ({
                           LIVE STREAM{hasExplicitDj ? ` · ${djLabel}` : ""}
                         </span>
                       )}
+                      {stallRecoveryState?.status && stallRecoveryState.status !== "idle" && (
+                        <div className={`stall-recovery-badge status-${stallRecoveryState.status}`} role="status" style={{ marginTop: 6 }}>
+                          <span>{stallRecoveryState.message || "Recovering stream..."}</span>
+                          {stallRecoveryState.status === "failed" && retryCurrentTrack && (
+                            <button type="button" className="stall-retry-btn" onClick={retryCurrentTrack}>
+                              Retry
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
                     <span
                       className="quality-source-pill"
@@ -1168,11 +1235,42 @@ const PlayerBar = ({
                   onClick={() => setIsEqOpen((open) => !open)}
                   aria-expanded={isEqOpen}
                 >
-                  {isEqOpen ? "Hide EQ" : "5-band EQ"}
+                  {isEqOpen ? "Hide EQ & Vibe" : "EQ & Vibe"}
                 </button>
               </div>
               {isEqOpen && (
                 <div className="sheet-eq-panel">
+                  {tempoPresets.length > 0 && setTempoPreset && (
+                    <div className="tempo-dsp-section">
+                      <div className="tempo-dsp-header">
+                        <span>Vibe / Tempo</span>
+                        {setDspBypass && (
+                          <button
+                            type="button"
+                            className={`dsp-bypass-btn${dspBypass ? " bypassed" : ""}`}
+                            onClick={() => setDspBypass(!dspBypass)}
+                            aria-pressed={dspBypass}
+                          >
+                            {dspBypass ? "FX Bypassed" : "FX Active"}
+                          </button>
+                        )}
+                      </div>
+                      <div className="tempo-preset-grid" role="group" aria-label="Vibe and Tempo DSP presets">
+                        {tempoPresets.map((preset) => (
+                          <button
+                            type="button"
+                            key={preset.id}
+                            className={`tempo-preset-btn${tempoPreset === preset.id ? " active" : ""}`}
+                            aria-pressed={tempoPreset === preset.id}
+                            onClick={() => setTempoPreset(preset.id)}
+                          >
+                            <strong>{preset.label}</strong>
+                            <small>{preset.rate.toFixed(2)}x</small>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                   <div className="quick-eq-presets" aria-label="Equalizer presets">
                     {[["Flat", "Flat"], ["Extreme Bass", "Bass"], ["Club / EDM", "Club"], ["Vocal Clarity", "Vocal"]].map(([preset, label]) => (
                       <button

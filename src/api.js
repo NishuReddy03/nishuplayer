@@ -1,5 +1,5 @@
 import { getTimeOfDayMood } from "./taste.js";
-import { classifyTrackEras, dedupeTracks, upsertCatalogTracks } from "./utils/catalogPool.js";
+import { classifyTrackEras, dedupeTracks, getTrackDedupeKey, upsertCatalogTracks } from "./utils/catalogPool.js";
 
 const JAMENDO_BASE = "https://api.jamendo.com/v3.0";
 const JAMENDO_CLIENT_ID = import.meta.env.VITE_JAMENDO_CLIENT_ID || "56d30c95";
@@ -7,6 +7,7 @@ const AUDIUS_DISCOVERY_URL = "https://api.audius.co";
 const MUSICBRAINZ_BASE = "https://musicbrainz.org/ws/2";
 const AUDIUS_APP_NAME = "NishuPlayer";
 const ARCHIVE_BASE = "https://archive.org";
+const ITUNES_SEARCH_BASE = "https://itunes.apple.com/search";
 // Browsers control User-Agent; deployments needing this identity require a server-side proxy.
 const MUSICBRAINZ_USER_AGENT = "NishuPlayer/1.0.0 (https://github.com/NishuReddy03/nishuplayer)";
 const PLACEHOLDER_IMAGE = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1 1'%3E%3C/svg%3E";
@@ -34,9 +35,11 @@ const isInReleaseWindow = (song, window) => {
 const languageQueries = {
   english: { search: "english", matches: ["english"] },
   hindi: { search: "hindi", matches: ["hindi", "bollywood", "hindustani"] },
-  telugu: { search: "telugu", matches: ["telugu"] },
+  telugu: { search: "telugu", matches: ["telugu", "tollywood"] },
   punjabi: { search: "punjabi", matches: ["punjabi"] },
-  tamil: { search: "tamil", matches: ["tamil"] },
+  tamil: { search: "tamil", matches: ["tamil", "kollywood"] },
+  kannada: { search: "kannada", matches: ["kannada", "sandalwood"] },
+  malayalam: { search: "malayalam", matches: ["malayalam", "mollywood"] },
 };
 
 const styleTags = [
@@ -520,6 +523,8 @@ export const getLatestReleases = async ({ limit = 200, filter = "All", page = 0 
       telugu: ["te"],
       tamil: ["ta"],
       punjabi: ["pa"],
+      kannada: ["kn"],
+      malayalam: ["ml"],
     };
     return terms.some((term) => (` ${content} `).includes(` ${normalize(term)} `))
       || (languageCodes[language] || []).includes(languageCode);
@@ -2022,4 +2027,429 @@ export const getBecauseYouListened = async (profile = {}, limit = 50) => {
 
   const fallback = await getTrending(profile.dominantLanguage || "all");
   return filterFreshRecommendations(fallback, profile, limit);
+};
+
+const ITUNES_LANGUAGE_HINTS = [
+  { key: "telugu", pattern: /\b(telugu|tollywood)\b/i },
+  { key: "tamil", pattern: /\b(tamil|kollywood)\b/i },
+  { key: "hindi", pattern: /\b(hindi|bollywood|hindustani)\b/i },
+  { key: "kannada", pattern: /\b(kannada|sandalwood)\b/i },
+  { key: "malayalam", pattern: /\b(malayalam|mollywood)\b/i },
+  { key: "punjabi", pattern: /\b(punjabi|bhangra)\b/i },
+  { key: "english", pattern: /\b(english|hollywood|pop|rock|hip[- ]?hop)\b/i },
+];
+
+const upscaleItunesArtwork = (artworkUrl) => {
+  if (!artworkUrl || typeof artworkUrl !== "string") return PLACEHOLDER_IMAGE;
+  return artworkUrl
+    .replace(/\/100x100([^/?#]*)$/i, "/500x500$1")
+    .replace(/100x100(bb)?/gi, "500x500$1");
+};
+
+const inferDiscoveryLanguage = (text = "", fallback = "global") => {
+  const haystack = String(text || "");
+  for (const entry of ITUNES_LANGUAGE_HINTS) {
+    if (entry.pattern.test(haystack)) return entry.key;
+  }
+  return fallback || "global";
+};
+
+const mapItunesTrack = (track, { term = "", language = "" } = {}) => {
+  const previewUrl = typeof track?.previewUrl === "string" ? track.previewUrl.trim() : "";
+  const externalUrl = typeof track?.trackViewUrl === "string" ? track.trackViewUrl.trim() : "";
+  const playability = previewUrl
+    ? "preview"
+    : (externalUrl ? "external" : "unavailable");
+  const tags = [track?.primaryGenreName].filter(Boolean);
+  const resolvedLanguage = (language && language !== "all" && language !== "global")
+    ? String(language).toLowerCase()
+    : inferDiscoveryLanguage(
+      [term, track?.primaryGenreName, track?.collectionName, track?.trackName].filter(Boolean).join(" "),
+      "global",
+    );
+
+  return {
+    id: `itn-${track.trackId}`,
+    sourceId: String(track.trackId),
+    albumId: track.collectionId ? `itn-${track.collectionId}` : "",
+    artistId: track.artistId ? `itn-${track.artistId}` : "",
+    source: "iTunes Preview",
+    url: previewUrl,
+    isPreviewOnly: Boolean(previewUrl),
+    playability,
+    externalUrl,
+    isPlayable: Boolean(previewUrl),
+    title: track.trackName || track.collectionName || "Unknown Title",
+    artist: track.artistName || "Unknown Artist",
+    album: track.collectionName || "Single",
+    releaseDate: track.releaseDate || "",
+    duration: Math.round((track.trackTimeMillis || 0) / 1000),
+    image: track.artworkUrl100 ? upscaleItunesArtwork(track.artworkUrl100) : PLACEHOLDER_IMAGE,
+    tags,
+    language: resolvedLanguage,
+    audioQuality: previewUrl
+      ? { bitrate: 256, format: "AAC Preview", lossless: false }
+      : { bitrate: 0, format: "", lossless: false },
+  };
+};
+
+/**
+ * Queries iTunes Search API for discovery tracks with official 30s previews or external metadata.
+ * Never invents streaming URLs; only sets `url` when `track.previewUrl` exists.
+ */
+export const getItunesDiscoveryTracks = async ({
+  term = "",
+  media = "music",
+  limit = 25,
+  country = "IN",
+  language = "",
+} = {}) => {
+  const query = String(term || "").trim();
+  if (!query) return [];
+
+  const resolvedLimit = Math.min(200, Math.max(1, Number(limit) || 25));
+  const params = new URLSearchParams({
+    term: query,
+    media: media || "music",
+    limit: String(resolvedLimit),
+    country: String(country || "IN"),
+  });
+  if ((media || "music") === "music") {
+    params.set("entity", "song");
+  }
+
+  const data = await fetchJson(`${ITUNES_SEARCH_BASE}?${params}`, 9000);
+  if (!Array.isArray(data?.results)) return [];
+
+  return data.results
+    .filter((track) => track && track.trackId && (track.trackName || track.collectionName))
+    .map((track) => mapItunesTrack(track, { term: query, language }))
+    .slice(0, resolvedLimit);
+};
+
+const annotateDiscoveryTrack = (track, { languageHint = "", isSoundtrack = false } = {}) => {
+  if (!track || typeof track !== "object") return null;
+  const url = String(track.url || "").trim();
+  const externalUrl = String(track.externalUrl || "").trim();
+  const isPreview = Boolean(track.isPreviewOnly || track.playability === "preview" || track.source === "iTunes Preview");
+  let playability = track.playability;
+  if (!playability) {
+    if (isPreview && url) playability = "preview";
+    else if (url) playability = "full";
+    else if (externalUrl) playability = "external";
+    else playability = "unavailable";
+  }
+
+  const normalizedHint = languageHint && languageHint !== "all" ? String(languageHint).toLowerCase() : "";
+  const trackLang = track.language && track.language !== "global"
+    ? String(track.language).toLowerCase()
+    : inferDiscoveryLanguage(
+      [track.title, track.album, Array.isArray(track.tags) ? track.tags.join(" ") : track.tags].filter(Boolean).join(" "),
+      normalizedHint || "global",
+    );
+
+  return {
+    ...track,
+    url,
+    externalUrl,
+    playability,
+    isPreviewOnly: playability === "preview",
+    isPlayable: playability === "full" || playability === "preview",
+    language: trackLang,
+    ...(isSoundtrack ? { isSoundtrack: true } : {}),
+  };
+};
+
+const combineMultiSourceTracks = (collections, limit = 120, { languageHint = "", isSoundtrack = false } = {}) => {
+  const annotated = collections
+    .flat()
+    .map((track) => annotateDiscoveryTrack(track, { languageHint, isSoundtrack }))
+    .filter((track) => track && track.id && track.playability !== "unavailable");
+
+  const fullCandidates = [];
+  const previewCandidates = [];
+  const externalCandidates = [];
+
+  for (const track of annotated) {
+    if (track.playability === "full") fullCandidates.push(track);
+    else if (track.playability === "preview") previewCandidates.push(track);
+    else if (track.playability === "external") externalCandidates.push(track);
+  }
+
+  // Deduplicate full tracks first so a 30s preview never overwrites a full stream
+  const dedupedFull = dedupeTracks(fullCandidates);
+  const seenIds = new Set(dedupedFull.map((track) => track.id));
+  const seenKeys = new Set(dedupedFull.map(getTrackDedupeKey).filter(Boolean));
+
+  const uniquePreviewCandidates = previewCandidates.filter((track) => {
+    const key = getTrackDedupeKey(track);
+    if (seenIds.has(track.id)) return false;
+    if (key && seenKeys.has(key)) return false;
+    return true;
+  });
+  const dedupedPreview = dedupeTracks(uniquePreviewCandidates);
+  for (const track of dedupedPreview) {
+    seenIds.add(track.id);
+    const key = getTrackDedupeKey(track);
+    if (key) seenKeys.add(key);
+  }
+
+  const dedupedExternal = [];
+  for (const track of externalCandidates) {
+    const key = getTrackDedupeKey(track);
+    if (seenIds.has(track.id) || (key && seenKeys.has(key))) continue;
+    seenIds.add(track.id);
+    if (key) seenKeys.add(key);
+    dedupedExternal.push(track);
+  }
+
+  const sortByReleaseAndPlayability = (left, right) => {
+    const leftPlayable = left.isPlayable ? 1 : 0;
+    const rightPlayable = right.isPlayable ? 1 : 0;
+    if (leftPlayable !== rightPlayable) return rightPlayable - leftPlayable;
+    const leftDate = Date.parse(left.releaseDate || "") || 0;
+    const rightDate = Date.parse(right.releaseDate || "") || 0;
+    if (leftDate !== rightDate) return rightDate - leftDate;
+    const tier = { full: 3, preview: 2, external: 1 };
+    return (tier[right.playability] || 0) - (tier[left.playability] || 0);
+  };
+
+  return [...dedupedFull, ...dedupedPreview, ...dedupedExternal]
+    .sort(sortByReleaseAndPlayability)
+    .slice(0, limit);
+};
+
+const MULTI_SOURCE_ITUNES_QUERIES = {
+  telugu: [{ term: "telugu latest songs", country: "IN" }],
+  tamil: [{ term: "tamil latest songs", country: "IN" }],
+  hindi: [{ term: "hindi bollywood latest songs", country: "IN" }],
+  kannada: [{ term: "kannada latest songs", country: "IN" }],
+  malayalam: [{ term: "malayalam latest songs", country: "IN" }],
+  punjabi: [{ term: "punjabi latest songs", country: "IN" }],
+  english: [{ term: "english pop new releases", country: "US" }],
+  all: [
+    { term: "latest indian songs", country: "IN" },
+    { term: "new music releases", country: "US" },
+  ],
+};
+
+/**
+ * Fetches daily/recent releases across Audius, Jamendo, Internet Archive, and iTunes Search API,
+ * clearly distinguishing "full" vs "preview" vs "external" tracks.
+ */
+export const getMultiSourceNewReleases = async ({ language = "all", limit = 120 } = {}) => {
+  const languageKey = catalogLanguage(language || "all");
+  const isAll = languageKey === "all";
+  const isEnglish = languageKey === "english";
+  const searchTerm = isAll ? "" : (languageQueries[languageKey]?.search || languageKey);
+  const itunesSpecs = MULTI_SOURCE_ITUNES_QUERIES[languageKey]
+    || [{ term: `${searchTerm} latest songs`, country: "IN" }];
+
+  const providerRequests = [
+    getAudiusTracks({
+      endpoint: isAll ? "/v1/tracks/trending" : "/v1/tracks/search",
+      query: isAll ? "" : `${searchTerm} music`,
+      sortMethod: isAll ? "" : "recent",
+      time: isAll ? "week" : "",
+      limit: 80,
+    }),
+    ...(isAll
+      ? [getAudiusTracks({ endpoint: "/v1/tracks/search", query: "new release", sortMethod: "recent", limit: 60 })]
+      : [getAudiusTracks({ endpoint: "/v1/tracks/search", query: `${searchTerm} songs`, sortMethod: "recent", limit: 60 })]),
+    getJamendoTracks({
+      search: isAll || isEnglish ? "" : searchTerm,
+      fuzzytags: isAll || isEnglish ? [] : [searchTerm],
+      language: isEnglish ? "en" : "",
+      order: "releasedate_desc",
+      type: "single albumtrack",
+      limit: 120,
+    }),
+    getArchiveTracks({
+      query: isAll || isEnglish
+        ? "mediatype:(audio) AND format:(MP3)"
+        : archiveLanguageQuery(searchTerm),
+      limit: 16,
+      newest: true,
+      sortBy: "publicdate",
+    }),
+    ...itunesSpecs.map((spec) => getItunesDiscoveryTracks({
+      term: spec.term,
+      media: "music",
+      limit: 25,
+      country: spec.country,
+      language: isAll ? "" : languageKey,
+    })),
+  ];
+
+  const settled = await Promise.allSettled(providerRequests);
+  const collections = settled.map((entry) => (entry.status === "fulfilled" && Array.isArray(entry.value) ? entry.value : []));
+  const combined = combineMultiSourceTracks(collections, limit, {
+    languageHint: isAll ? "" : languageKey,
+  });
+
+  const fullPlayable = combined.filter((track) => track.playability === "full");
+  if (fullPlayable.length) {
+    upsertCatalogTracks(fullPlayable, { eraHint: "latest", languageHint: languageKey });
+  }
+  return combined;
+};
+
+const MOVIE_SOUNDTRACK_QUERIES = {
+  telugu: {
+    languageHint: "telugu",
+    audius: ["telugu movie songs", "tollywood soundtrack"],
+    jamendo: ["telugu soundtrack", "indian film"],
+    archive: "telugu movie OR telugu soundtrack OR tollywood",
+    itunes: [
+      { term: "telugu movie soundtrack", country: "IN" },
+      { term: "telugu original motion picture soundtrack", country: "IN" },
+    ],
+  },
+  tamil: {
+    languageHint: "tamil",
+    audius: ["tamil movie songs", "kollywood soundtrack"],
+    jamendo: ["tamil soundtrack", "indian film"],
+    archive: "tamil movie OR tamil soundtrack OR kollywood",
+    itunes: [
+      { term: "tamil movie soundtrack", country: "IN" },
+      { term: "tamil original motion picture soundtrack", country: "IN" },
+    ],
+  },
+  hindi: {
+    languageHint: "hindi",
+    audius: ["bollywood movie songs", "hindi soundtrack"],
+    jamendo: ["bollywood soundtrack", "hindi film"],
+    archive: "hindi movie OR bollywood soundtrack",
+    itunes: [
+      { term: "hindi movie soundtrack", country: "IN" },
+      { term: "bollywood original motion picture soundtrack", country: "IN" },
+    ],
+  },
+  kannada: {
+    languageHint: "kannada",
+    audius: ["kannada movie songs", "sandalwood soundtrack"],
+    jamendo: ["kannada soundtrack", "indian film"],
+    archive: "kannada movie OR kannada soundtrack OR sandalwood",
+    itunes: [
+      { term: "kannada movie soundtrack", country: "IN" },
+      { term: "kannada original motion picture soundtrack", country: "IN" },
+    ],
+  },
+  malayalam: {
+    languageHint: "malayalam",
+    audius: ["malayalam movie songs", "mollywood soundtrack"],
+    jamendo: ["malayalam soundtrack", "indian film"],
+    archive: "malayalam movie OR malayalam soundtrack OR mollywood",
+    itunes: [
+      { term: "malayalam movie soundtrack", country: "IN" },
+      { term: "malayalam original motion picture soundtrack", country: "IN" },
+    ],
+  },
+  english: {
+    languageHint: "english",
+    audius: ["movie soundtrack ost", "film score soundtrack"],
+    jamendo: ["soundtrack", "filmscore"],
+    archive: "motion picture soundtrack OR film score",
+    itunes: [
+      { term: "original motion picture soundtrack", country: "US" },
+      { term: "movie soundtrack ost", country: "US" },
+    ],
+  },
+  "indian-soundtracks": {
+    languageHint: "",
+    audius: ["indian movie soundtrack", "bollywood tollywood kollywood"],
+    jamendo: ["indian soundtrack", "bollywood"],
+    archive: "indian movie soundtrack OR bollywood OR tollywood OR kollywood",
+    itunes: [
+      { term: "indian original motion picture soundtrack", country: "IN" },
+      { term: "telugu hindi tamil movie soundtrack", country: "IN" },
+    ],
+  },
+  "international-soundtracks": {
+    languageHint: "english",
+    audius: ["hollywood soundtrack ost", "film score"],
+    jamendo: ["soundtrack", "cinematic"],
+    archive: "original motion picture soundtrack OR film score",
+    itunes: [
+      { term: "original motion picture soundtrack", country: "US" },
+      { term: "hollywood movie soundtrack", country: "US" },
+    ],
+  },
+};
+
+/**
+ * Discovers movie soundtrack & film song tracks by language or collection across
+ * Audius, Jamendo, Internet Archive, and iTunes Search API.
+ */
+export const getMovieSoundtracksByLanguage = async (language = "all", limit = 40) => {
+  const rawKey = String(language || "all").trim().toLowerCase();
+  const normalizedKey = rawKey.endsWith("-movies")
+    ? rawKey.replace(/-movies$/, "")
+    : rawKey;
+
+  const selectedSpecs = normalizedKey === "all"
+    ? [
+      MOVIE_SOUNDTRACK_QUERIES["indian-soundtracks"],
+      MOVIE_SOUNDTRACK_QUERIES["international-soundtracks"],
+    ]
+    : [
+      MOVIE_SOUNDTRACK_QUERIES[normalizedKey] || {
+        languageHint: normalizedKey,
+        audius: [`${normalizedKey} movie songs`, `${normalizedKey} soundtrack`],
+        jamendo: [`${normalizedKey} soundtrack`],
+        archive: `${normalizedKey} movie OR ${normalizedKey} soundtrack`,
+        itunes: [{ term: `${normalizedKey} movie soundtrack`, country: "IN" }],
+      },
+    ];
+
+  const requests = [];
+  for (const spec of selectedSpecs) {
+    for (const query of spec.audius) {
+      requests.push(getAudiusTracks({
+        endpoint: "/v1/tracks/search",
+        query,
+        sortMethod: "recent",
+        limit: 40,
+      }));
+    }
+    requests.push(getJamendoTracks({
+      search: spec.jamendo[0] || "soundtrack",
+      fuzzytags: ["soundtrack", "filmscore", spec.languageHint].filter(Boolean),
+      order: "releasedate_desc",
+      type: "single albumtrack",
+      limit: 60,
+    }));
+    requests.push(getArchiveTracks({
+      query: `(${spec.archive}) AND mediatype:(audio) AND format:(MP3)`,
+      limit: 12,
+      newest: true,
+      sortBy: "publicdate",
+    }));
+    for (const itunesSpec of spec.itunes) {
+      requests.push(getItunesDiscoveryTracks({
+        term: itunesSpec.term,
+        media: "music",
+        limit: 25,
+        country: itunesSpec.country,
+        language: spec.languageHint || "",
+      }));
+    }
+  }
+
+  const settled = await Promise.allSettled(requests);
+  const collections = settled.map((entry) => (entry.status === "fulfilled" && Array.isArray(entry.value) ? entry.value : []));
+  const languageHint = normalizedKey === "all" || normalizedKey === "indian-soundtracks"
+    ? ""
+    : (normalizedKey === "international-soundtracks" ? "english" : normalizedKey);
+
+  const combined = combineMultiSourceTracks(collections, limit, {
+    languageHint,
+    isSoundtrack: true,
+  });
+
+  const fullPlayable = combined.filter((track) => track.playability === "full");
+  if (fullPlayable.length) {
+    upsertCatalogTracks(fullPlayable, { eraHint: "latest", languageHint });
+  }
+  return combined;
 };

@@ -2,8 +2,14 @@ import React from "react";
 import { musicStore } from "../store.js";
 import {
   getOfflineAudioObjectUrl,
+  prefetchTrackToCache,
   releaseOfflineAudioObjectUrl,
+  setActiveOfflineTrackId,
 } from "../utils/offlineCache.js";
+import {
+  applyPinnedVersion,
+  findAlternativeStreams,
+} from "../utils/meldEngine.js";
 
 export const EQ_PRESETS = {
   Flat: [0, 0, 0, 0, 0],
@@ -11,6 +17,25 @@ export const EQ_PRESETS = {
   "Club / EDM": [5, 4, 0, 3, 4],
   "Vocal Clarity": [-3, -1, 2, 4, 2],
   "Studio Hi-Fi": [1, 1, 0, 1, 2],
+};
+
+export const TEMPO_PRESETS = {
+  original: { id: "original", label: "Original", rate: 1.0, preservesPitch: true },
+  slowed: { id: "slowed", label: "Slowed + Warm Bass", rate: 0.88, preservesPitch: false },
+  lofi: { id: "lofi", label: "Lo-Fi Chill", rate: 0.93, preservesPitch: false },
+  nightcore: { id: "nightcore", label: "Nightcore Boost", rate: 1.15, preservesPitch: false },
+};
+
+const TEMPO_PRESET_STORAGE_KEY = "nishu_tempo_preset";
+const STALL_BUFFER_TIMEOUT_MS = 4500;
+const PREFETCH_TRIGGER_SECONDS = 8;
+const MAX_STALL_RECOVERY_ATTEMPTS = 4;
+const MAKEUP_GAIN_FACTOR = 0.85;
+
+const IDLE_STALL_STATE = {
+  status: "idle",
+  message: "",
+  attempts: 0,
 };
 
 const EQ_FREQUENCIES = [60, 150, 1000, 4000, 12000];
@@ -23,6 +48,41 @@ const EQ_LABELS = [
 ];
 
 const secureUrl = (url) => String(url || "").replace(/^http:\/\//i, "https://");
+
+const readStoredTempoPreset = () => {
+  try {
+    const raw = localStorage.getItem(TEMPO_PRESET_STORAGE_KEY);
+    if (!raw) return "original";
+    const cleaned = raw.startsWith('"') ? JSON.parse(raw) : raw;
+    return TEMPO_PRESETS[cleaned] ? cleaned : "original";
+  } catch {
+    return "original";
+  }
+};
+
+const createWarmTapeCurve = (drive = 1.6, samples = 256) => {
+  const curve = new Float32Array(samples);
+  const norm = Math.tanh(drive) || 1;
+  for (let i = 0; i < samples; i += 1) {
+    const x = (i * 2) / (samples - 1) - 1;
+    curve[i] = Math.tanh(x * drive) / norm;
+  }
+  return curve;
+};
+
+const applyPlaybackTempoToAudio = (audio, preset, rateOverride) => {
+  if (!audio) return;
+  const resolvedPreset = preset || TEMPO_PRESETS.original;
+  const targetRate = typeof rateOverride === "number" && Number.isFinite(rateOverride) && rateOverride > 0
+    ? rateOverride
+    : resolvedPreset.rate;
+  const preservesPitch = Boolean(resolvedPreset.preservesPitch);
+  audio.playbackRate = targetRate;
+  audio.defaultPlaybackRate = targetRate;
+  if ("preservesPitch" in audio) audio.preservesPitch = preservesPitch;
+  if ("mozPreservesPitch" in audio) audio.mozPreservesPitch = preservesPitch;
+  if ("webkitPreservesPitch" in audio) audio.webkitPreservesPitch = preservesPitch;
+};
 
 const getCrossfadeLevels = (progress, style) => {
   const outgoing = Math.cos(progress * Math.PI / 2);
@@ -45,12 +105,34 @@ export const useAudio = () => {
   const audioContextRef = React.useRef(null);
   const gainNodeRef = React.useRef(null);
   const eqNodesRef = React.useRef([]);
+  const warmBassFilterRef = React.useRef(null);
+  const lofiLowpassRef = React.useRef(null);
+  const lofiShaperRef = React.useRef(null);
+  const brillianceFilterRef = React.useRef(null);
+  const warmTapeCurveRef = React.useRef(null);
   const analyserNodeRef = React.useRef(null);
   const compressorNodeRef = React.useRef(null);
   const crossfadeTimerRef = React.useRef(null);
   const crossfadeRef = React.useRef(null);
   const sourceRequestIdRef = React.useRef(0);
   const offlineSourceUrlRef = React.useRef("");
+
+  // Phase 2A: N+1 prefetch refs
+  const continuousPlaySecondsRef = React.useRef(0);
+  const lastTimeUpdateAtRef = React.useRef(0);
+  const prefetchedNextKeyRef = React.useRef("");
+  const prefetchAbortRef = React.useRef(null);
+
+  // Phase 2C: Smart stall recovery refs
+  const stallTimerRef = React.useRef(null);
+  const recoveryLockRef = React.useRef(false);
+  const recoveryAbortRef = React.useRef(null);
+  const attemptedUrlsRef = React.useRef(new Set());
+  const recoveryAttemptsRef = React.useRef(0);
+  const pendingRecoveryTimeRef = React.useRef(null);
+  const lastProgressTimeRef = React.useRef(-1);
+  const currentTrackIdRef = React.useRef(null);
+
   const [isAudioContextReady, setIsAudioContextReady] = React.useState(false);
   const [isMobileAudioBlocked, setIsMobileAudioBlocked] = React.useState(false);
   const [userInteracted, setUserInteracted] = React.useState(false);
@@ -59,12 +141,61 @@ export const useAudio = () => {
   const [eqGains, setEqGains] = React.useState(EQ_PRESETS.Flat);
   const [crossfadeProgress, setCrossfadeProgress] = React.useState(0);
 
+  const [tempoPreset, setTempoPresetState] = React.useState(readStoredTempoPreset);
+  const [dspBypass, setDspBypassState] = React.useState(false);
+  const [stallRecoveryState, setStallRecoveryState] = React.useState(IDLE_STALL_STATE);
+
+  const tempoPresetRef = React.useRef(tempoPreset);
+  const dspBypassRef = React.useRef(dspBypass);
+  const stallStatusRef = React.useRef(IDLE_STALL_STATE.status);
+
+  const updateStallState = React.useCallback((nextState) => {
+    stallStatusRef.current = nextState.status;
+    setStallRecoveryState(nextState);
+  }, []);
+
   const isMobile = React.useMemo(() => (
     /android|webos|iphone|ipad|ipod|blackberry|iemobile|opera mini/i.test(navigator.userAgent.toLowerCase())
     || (window.innerWidth <= 768 && window.innerHeight <= 1024)
     || "ontouchstart" in window
     || navigator.maxTouchPoints > 0
   ), []);
+
+  const applyDspPresetNodes = React.useCallback((presetId, bypass) => {
+    const context = audioContextRef.current;
+    if (!context) return;
+    const now = context.currentTime;
+    const isBypassed = Boolean(bypass) || presetId === "original";
+
+    let warmBassGain = 0;
+    let lowpassFreq = 20000;
+    let useShaper = false;
+    let brillianceGain = 0;
+
+    if (!isBypassed) {
+      if (presetId === "slowed") {
+        warmBassGain = 4.5;
+      } else if (presetId === "lofi") {
+        warmBassGain = 3.0;
+        lowpassFreq = 3400;
+        useShaper = true;
+        brillianceGain = -2.0;
+      } else if (presetId === "nightcore") {
+        warmBassGain = 1.5;
+        brillianceGain = 4.0;
+      }
+    }
+
+    warmBassFilterRef.current?.gain.setTargetAtTime(warmBassGain, now, 0.04);
+    lofiLowpassRef.current?.frequency.setTargetAtTime(lowpassFreq, now, 0.04);
+    if (lofiShaperRef.current) {
+      if (useShaper && !warmTapeCurveRef.current) {
+        warmTapeCurveRef.current = createWarmTapeCurve(1.6, 256);
+      }
+      lofiShaperRef.current.curve = useShaper ? warmTapeCurveRef.current : null;
+    }
+    brillianceFilterRef.current?.gain.setTargetAtTime(brillianceGain, now, 0.04);
+  }, []);
 
   const connectAudioSources = React.useCallback(() => {
     const context = audioContextRef.current;
@@ -105,6 +236,7 @@ export const useAudio = () => {
       decks[0].gain.value = activeDeckRef.current === secondAudioRef.current ? 0 : 1;
       decks[1].gain.value = activeDeckRef.current === secondAudioRef.current ? 1 : 0;
       deckGainsRef.current = decks;
+
       eqNodesRef.current = EQ_FREQUENCIES.map((frequency, index) => {
         const filter = context.createBiquadFilter();
         filter.type = index === 0 ? "lowshelf" : index === 4 ? "highshelf" : "peaking";
@@ -113,20 +245,48 @@ export const useAudio = () => {
         return filter;
       });
 
+      const warmBassFilter = context.createBiquadFilter();
+      warmBassFilter.type = "lowshelf";
+      warmBassFilter.frequency.value = 110;
+      warmBassFilter.gain.value = 0;
+      warmBassFilterRef.current = warmBassFilter;
+
+      const lofiLowpass = context.createBiquadFilter();
+      lofiLowpass.type = "lowpass";
+      lofiLowpass.frequency.value = 20000;
+      lofiLowpass.Q.value = 0.7;
+      lofiLowpassRef.current = lofiLowpass;
+
+      const lofiShaper = context.createWaveShaper();
+      lofiShaper.oversample = "2x";
+      lofiShaper.curve = null;
+      lofiShaperRef.current = lofiShaper;
+
+      const brillianceFilter = context.createBiquadFilter();
+      brillianceFilter.type = "highshelf";
+      brillianceFilter.frequency.value = 8000;
+      brillianceFilter.gain.value = 0;
+      brillianceFilterRef.current = brillianceFilter;
+
       const analyser = context.createAnalyser();
       analyser.fftSize = 2048;
       analyser.smoothingTimeConstant = 0.82;
       analyserNodeRef.current = analyser;
 
       const compressor = context.createDynamicsCompressor();
-      compressor.threshold.value = -3;
-      compressor.knee.value = 12;
-      compressor.ratio.value = 12;
-      compressor.attack.value = 0.003;
-      compressor.release.value = 0.18;
+      compressor.threshold.value = -14;
+      compressor.knee.value = 18;
+      compressor.ratio.value = 4;
+      compressor.attack.value = 0.005;
+      compressor.release.value = 0.22;
       compressorNodeRef.current = compressor;
+
+      const storeState = musicStore.getState();
+      const clampedVolume = storeState.isMuted
+        ? 0
+        : Math.max(0, Math.min(1, Number(storeState.volume) || 0));
       gainNodeRef.current = context.createGain();
-      gainNodeRef.current.gain.value = musicStore.getState().volume * 0.7079;
+      gainNodeRef.current.gain.value = clampedVolume * MAKEUP_GAIN_FACTOR;
 
       decks.forEach((deck, index) => {
         deck.connect(eqNodesRef.current[0]);
@@ -136,10 +296,18 @@ export const useAudio = () => {
         node.gain.value = EQ_PRESETS.Flat[index];
         if (index < eqNodesRef.current.length - 1) node.connect(eqNodesRef.current[index + 1]);
       });
-      eqNodesRef.current[eqNodesRef.current.length - 1].connect(analyser);
+
+      // Chain: eqNodes -> warmBassFilter -> lofiLowpass -> lofiShaper -> brillianceFilter -> analyser -> compressor -> gainNode
+      eqNodesRef.current[eqNodesRef.current.length - 1].connect(warmBassFilter);
+      warmBassFilter.connect(lofiLowpass);
+      lofiLowpass.connect(lofiShaper);
+      lofiShaper.connect(brillianceFilter);
+      brillianceFilter.connect(analyser);
       analyser.connect(compressor);
       compressor.connect(gainNodeRef.current);
       gainNodeRef.current.connect(context.destination);
+
+      applyDspPresetNodes(tempoPresetRef.current, dspBypassRef.current);
       connectAudioSources();
       setIsUsingWebAudio(true);
       return true;
@@ -148,7 +316,7 @@ export const useAudio = () => {
       setIsUsingWebAudio(false);
       return false;
     }
-  }, [connectAudioSources]);
+  }, [applyDspPresetNodes, connectAudioSources]);
 
   const setDeckLevel = React.useCallback((audio, level) => {
     const index = audio === secondAudioRef.current ? 1 : 0;
@@ -157,7 +325,8 @@ export const useAudio = () => {
     if (context && deckGain) {
       deckGain.gain.setTargetAtTime(level, context.currentTime, 0.04);
     } else {
-      const volume = musicStore.getState().volume;
+      const state = musicStore.getState();
+      const volume = state.isMuted ? 0 : Math.max(0, Math.min(1, Number(state.volume) || 0));
       audio.volume = Math.max(0, Math.min(1, volume * level));
     }
   }, []);
@@ -179,6 +348,39 @@ export const useAudio = () => {
       filter?.gain.setTargetAtTime(0, audioContextRef.current?.currentTime || 0, 0.08);
     });
   }, [setDeckLevel]);
+
+  const clearStallTimer = React.useCallback(() => {
+    if (stallTimerRef.current !== null) {
+      window.clearTimeout(stallTimerRef.current);
+      stallTimerRef.current = null;
+    }
+  }, []);
+
+  const resetRecoveryForNewTrack = React.useCallback((song) => {
+    clearStallTimer();
+    recoveryAbortRef.current?.abort();
+    recoveryAbortRef.current = null;
+    recoveryLockRef.current = false;
+    recoveryAttemptsRef.current = 0;
+    pendingRecoveryTimeRef.current = null;
+    lastProgressTimeRef.current = -1;
+    attemptedUrlsRef.current.clear();
+    if (song?.url) {
+      attemptedUrlsRef.current.add(secureUrl(song.url));
+    }
+    currentTrackIdRef.current = song?.id || null;
+    updateStallState(IDLE_STALL_STATE);
+  }, [clearStallTimer, updateStallState]);
+
+  const applyActiveTempoToDecks = React.useCallback((presetOverride) => {
+    const preset = presetOverride || TEMPO_PRESETS[tempoPresetRef.current] || TEMPO_PRESETS.original;
+    const rate = preset.id === "original"
+      ? (Number(musicStore.getState().playbackRate) || preset.rate)
+      : preset.rate;
+    [originalAudioRef.current, secondAudioRef.current].forEach((audio) => {
+      applyPlaybackTempoToAudio(audio, preset, rate);
+    });
+  }, []);
 
   const nextTrackForState = React.useCallback((state) => {
     const { currentSong, queue } = state;
@@ -204,10 +406,13 @@ export const useAudio = () => {
       ? secondAudioRef.current
       : originalAudioRef.current;
     const nextSong = nextTrackForState(state);
-    if (!incoming || !nextSong?.url || incoming.src === secureUrl(nextSong.url)) return;
-    incoming.src = secureUrl(nextSong.url);
+    if (!incoming || !nextSong?.url) return;
+    const nextUrl = secureUrl(nextSong.url);
+    if (incoming.src === nextUrl) return;
+    incoming.src = nextUrl;
     incoming.load();
-  }, [nextTrackForState]);
+    applyActiveTempoToDecks();
+  }, [applyActiveTempoToDecks, nextTrackForState]);
 
   const beginCrossfade = React.useCallback(async (nextSong, overlap, style) => {
     if (crossfadeRef.current || !nextSong?.url) return;
@@ -216,12 +421,26 @@ export const useAudio = () => {
       ? secondAudioRef.current
       : originalAudioRef.current;
     if (!outgoing || !incoming) return;
-    const nextUrl = secureUrl(nextSong.url);
+
+    let nextUrl = secureUrl(nextSong.url);
+    if (nextSong?.id && nextSong?.url) {
+      try {
+        const cachedUrl = await getOfflineAudioObjectUrl(nextSong.url, nextSong.id);
+        if (cachedUrl) nextUrl = cachedUrl;
+      } catch {
+        // Fall back to network URL.
+      }
+    }
+
     if (incoming.src !== nextUrl) {
       incoming.src = nextUrl;
       incoming.load();
     }
-    incoming.playbackRate = musicStore.getState().playbackRate;
+    const preset = TEMPO_PRESETS[tempoPresetRef.current] || TEMPO_PRESETS.original;
+    const targetRate = preset.id === "original"
+      ? (Number(musicStore.getState().playbackRate) || preset.rate)
+      : preset.rate;
+    applyPlaybackTempoToAudio(incoming, preset, targetRate);
     setDeckLevel(incoming, 0);
     try {
       const context = audioContextRef.current;
@@ -282,6 +501,7 @@ export const useAudio = () => {
       });
       activeDeckRef.current = incoming;
       audioRef.current = incoming;
+      setActiveOfflineTrackId(transition.nextSong?.id || null);
       crossfadeRef.current = null;
       setCrossfadeProgress(0);
       const state = musicStore.getState();
@@ -293,22 +513,213 @@ export const useAudio = () => {
     }, 60);
   }, [setDeckLevel]);
 
+  const loadSourceWithSeek = React.useCallback((audio, src, savedTime, signal) => (
+    new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        audio.removeEventListener("loadedmetadata", onMetadata);
+        audio.removeEventListener("canplay", onCanPlay);
+        audio.removeEventListener("error", onErr);
+        signal?.removeEventListener("abort", onAbort);
+        window.clearTimeout(timeoutId);
+        resolve();
+      };
+      const onMetadata = () => {
+        if (savedTime > 0 && Number.isFinite(audio.duration) && savedTime < audio.duration) {
+          try {
+            audio.currentTime = savedTime;
+          } catch {
+            // Ignore non-seekable streams.
+          }
+        }
+      };
+      const onCanPlay = () => finish();
+      const onErr = () => finish();
+      const onAbort = () => finish();
+      const timeoutId = window.setTimeout(finish, 8000);
+
+      audio.addEventListener("loadedmetadata", onMetadata, { once: true });
+      audio.addEventListener("canplay", onCanPlay, { once: true });
+      audio.addEventListener("error", onErr, { once: true });
+      signal?.addEventListener("abort", onAbort, { once: true });
+
+      cancelCrossfade();
+      audio.src = src;
+      audio.load();
+      applyActiveTempoToDecks();
+    })
+  ), [applyActiveTempoToDecks, cancelCrossfade]);
+
+  const attemptStallRecovery = React.useCallback(async (reason = "buffering_timeout") => {
+    if (recoveryLockRef.current) return false;
+    const state = musicStore.getState();
+    const song = state.currentSong;
+    const audio = activeDeckRef.current || audioRef.current;
+    if (!song || !audio) return false;
+
+    clearStallTimer();
+
+    if (song.local || song.isLive) {
+      updateStallState({
+        status: "failed",
+        message: "Stream unavailable. Tap Retry to try again.",
+        attempts: recoveryAttemptsRef.current,
+      });
+      if (state.autoSkipOnFailure === true) {
+        state.skipFailedTrack?.();
+      }
+      return false;
+    }
+
+    recoveryLockRef.current = true;
+    recoveryAbortRef.current?.abort();
+    const controller = new AbortController();
+    recoveryAbortRef.current = controller;
+
+    if (audio.currentSrc) attemptedUrlsRef.current.add(secureUrl(audio.currentSrc));
+    if (audio.src && !audio.src.startsWith("blob:")) attemptedUrlsRef.current.add(secureUrl(audio.src));
+    if (song.url) attemptedUrlsRef.current.add(secureUrl(song.url));
+
+    if (pendingRecoveryTimeRef.current === null) {
+      pendingRecoveryTimeRef.current = Number.isFinite(audio.currentTime) && audio.currentTime > 0
+        ? audio.currentTime
+        : 0;
+    }
+
+    try {
+      updateStallState({
+        status: "recovering",
+        message: reason === "media_error"
+          ? "Stream error detected. Switching source..."
+          : "Buffering too long. Switching to backup stream...",
+        attempts: recoveryAttemptsRef.current + 1,
+      });
+
+      let alternatives = [];
+      try {
+        alternatives = await findAlternativeStreams(song);
+      } catch {
+        alternatives = [];
+      }
+
+      if (controller.signal.aborted || musicStore.getState().currentSong?.id !== song.id) {
+        return false;
+      }
+
+      const candidateQueue = (alternatives || []).filter((alt) => {
+        const candidateUrl = secureUrl(alt?.url);
+        return candidateUrl
+          && !candidateUrl.startsWith("blob:")
+          && !candidateUrl.startsWith("data:")
+          && !attemptedUrlsRef.current.has(candidateUrl);
+      });
+
+      for (const nextAlt of candidateQueue) {
+        if (recoveryAttemptsRef.current >= MAX_STALL_RECOVERY_ATTEMPTS) break;
+        if (controller.signal.aborted || musicStore.getState().currentSong?.id !== song.id) {
+          return false;
+        }
+
+        const nextAltUrl = secureUrl(nextAlt.url);
+        if (!nextAltUrl || attemptedUrlsRef.current.has(nextAltUrl)) continue;
+
+        recoveryAttemptsRef.current += 1;
+        updateStallState({
+          status: "recovering",
+          message: reason === "media_error"
+            ? "Stream error detected. Switching source..."
+            : "Buffering too long. Switching to backup stream...",
+          attempts: recoveryAttemptsRef.current,
+        });
+
+        attemptedUrlsRef.current.add(nextAltUrl);
+
+        let playbackUrl = nextAltUrl;
+        if (nextAlt.id && nextAlt.url) {
+          try {
+            const cachedUrl = await getOfflineAudioObjectUrl(nextAlt.url, nextAlt.id);
+            if (cachedUrl) playbackUrl = cachedUrl;
+          } catch {
+            // Fall back to network alternative URL.
+          }
+        }
+
+        if (controller.signal.aborted || musicStore.getState().currentSong?.id !== song.id) {
+          return false;
+        }
+
+        await loadSourceWithSeek(audio, playbackUrl, pendingRecoveryTimeRef.current || 0, controller.signal);
+
+        if (controller.signal.aborted || musicStore.getState().currentSong?.id !== song.id) {
+          return false;
+        }
+
+        if (!audio.error && audio.readyState >= 2) {
+          pendingRecoveryTimeRef.current = null;
+          connectAudioSources();
+          applyActiveTempoToDecks();
+          if (musicStore.getState().isPlaying) {
+            try {
+              await audio.play();
+            } catch {
+              // Playback may still require user gesture on mobile.
+            }
+          }
+          updateStallState({
+            status: "idle",
+            message: "",
+            attempts: recoveryAttemptsRef.current,
+          });
+          return true;
+        }
+      }
+
+      pendingRecoveryTimeRef.current = null;
+      updateStallState({
+        status: "failed",
+        message: "All stream sources failed. Tap Retry to try again.",
+        attempts: recoveryAttemptsRef.current,
+      });
+      if (musicStore.getState().autoSkipOnFailure === true) {
+        musicStore.getState().skipFailedTrack?.();
+      }
+      return false;
+    } finally {
+      recoveryLockRef.current = false;
+    }
+  }, [applyActiveTempoToDecks, clearStallTimer, connectAudioSources, loadSourceWithSeek, updateStallState]);
+
   const setAudioSource = React.useCallback(async (source) => {
     const audio = activeDeckRef.current || audioRef.current;
     const song = typeof source === "string" ? { url: source } : source;
     const nextUrl = secureUrl(song?.url);
     if (!audio || !nextUrl) return;
+
     const requestId = ++sourceRequestIdRef.current;
+    setActiveOfflineTrackId(song?.id || null);
+
+    if (song?.id !== currentTrackIdRef.current) {
+      continuousPlaySecondsRef.current = 0;
+      lastTimeUpdateAtRef.current = 0;
+      prefetchedNextKeyRef.current = "";
+      prefetchAbortRef.current?.abort();
+      prefetchAbortRef.current = null;
+      resetRecoveryForNewTrack(song);
+    }
+
     let playbackUrl = nextUrl;
     let offlineSourceUrl = "";
 
-    if (navigator.onLine === false && song?.id) {
+    // Reuse prefetched/pinned Cache API audio immediately online AND offline.
+    if (song?.id && song?.url) {
       try {
         const cachedUrl = await getOfflineAudioObjectUrl(song.url, song.id);
         if (cachedUrl) {
           playbackUrl = cachedUrl;
           offlineSourceUrl = song.url;
-        } else {
+        } else if (navigator.onLine === false) {
           console.warn(`Track is not available offline: ${song.title || song.url}`);
         }
       } catch (error) {
@@ -321,14 +732,78 @@ export const useAudio = () => {
       releaseOfflineAudioObjectUrl(offlineSourceUrlRef.current);
     }
     offlineSourceUrlRef.current = offlineSourceUrl;
-    if (audio.src === playbackUrl) return;
-    if (audio.src === nextUrl) return;
+
+    if (audio.src === playbackUrl) {
+      applyActiveTempoToDecks();
+      return;
+    }
+    if (playbackUrl === nextUrl && audio.src === nextUrl) {
+      applyActiveTempoToDecks();
+      return;
+    }
+
     cancelCrossfade();
     audio.src = playbackUrl;
     audio.load();
+    applyActiveTempoToDecks();
     connectAudioSources();
     preloadNext();
-  }, [cancelCrossfade, connectAudioSources, preloadNext]);
+  }, [applyActiveTempoToDecks, cancelCrossfade, connectAudioSources, preloadNext, resetRecoveryForNewTrack]);
+
+  const retryCurrentTrack = React.useCallback(async () => {
+    const state = musicStore.getState();
+    const song = state.currentSong;
+    const audio = activeDeckRef.current || audioRef.current;
+    if (!song?.url || !audio) return false;
+
+    clearStallTimer();
+    recoveryAbortRef.current?.abort();
+    const controller = new AbortController();
+    recoveryAbortRef.current = controller;
+    recoveryLockRef.current = false;
+    recoveryAttemptsRef.current = 0;
+    attemptedUrlsRef.current.clear();
+
+    const savedTime = Number.isFinite(audio.currentTime) && audio.currentTime > 0
+      ? audio.currentTime
+      : 0;
+    pendingRecoveryTimeRef.current = savedTime;
+
+    updateStallState({
+      status: "recovering",
+      message: "Retrying stream...",
+      attempts: 0,
+    });
+
+    let playbackUrl = secureUrl(song.url);
+    if (song.id) {
+      try {
+        const cachedUrl = await getOfflineAudioObjectUrl(song.url, song.id);
+        if (cachedUrl) playbackUrl = cachedUrl;
+      } catch {
+        // Fall back to direct URL.
+      }
+    }
+    attemptedUrlsRef.current.add(secureUrl(song.url));
+
+    await loadSourceWithSeek(audio, playbackUrl, savedTime, controller.signal);
+    if (controller.signal.aborted) return false;
+
+    if (!audio.error && audio.readyState >= 2) {
+      pendingRecoveryTimeRef.current = null;
+      connectAudioSources();
+      applyActiveTempoToDecks();
+      try {
+        await audio.play();
+        updateStallState(IDLE_STALL_STATE);
+        return true;
+      } catch {
+        // Fall through to alternative recovery if play fails.
+      }
+    }
+
+    return attemptStallRecovery("manual_retry");
+  }, [applyActiveTempoToDecks, attemptStallRecovery, clearStallTimer, connectAudioSources, loadSourceWithSeek, updateStallState]);
 
   const resumeAudioContext = React.useCallback(async () => {
     if (!audioContextRef.current) return false;
@@ -356,6 +831,7 @@ export const useAudio = () => {
       const resumed = audioContextRef.current.state === "running" || await resumeAudioContext();
       if (resumed) connectAudioSources();
     }
+    applyActiveTempoToDecks();
     if (audio.readyState < 2) {
       await Promise.race([
         new Promise((resolve) => audio.addEventListener("canplay", resolve, { once: true })),
@@ -371,17 +847,24 @@ export const useAudio = () => {
       console.warn("Audio playback failed:", error);
       return false;
     }
-  }, [isMobile, userInteracted, initializeWebAudio, resumeAudioContext, connectAudioSources]);
+  }, [applyActiveTempoToDecks, isMobile, userInteracted, initializeWebAudio, resumeAudioContext, connectAudioSources]);
 
   const pause = React.useCallback(() => {
+    clearStallTimer();
+    lastTimeUpdateAtRef.current = 0;
     cancelCrossfade();
     [audioRef.current, secondAudioRef.current].forEach((audio) => audio?.pause());
-  }, [cancelCrossfade]);
+  }, [cancelCrossfade, clearStallTimer]);
 
   const setVolume = React.useCallback((volume) => {
-    const clampedVolume = Math.max(0, Math.min(1, Number(volume) || 0));
+    const isMuted = Boolean(musicStore.getState().isMuted);
+    const clampedVolume = isMuted ? 0 : Math.max(0, Math.min(1, Number(volume) || 0));
     if (gainNodeRef.current && audioContextRef.current) {
-      gainNodeRef.current.gain.setTargetAtTime(clampedVolume * 0.7079, audioContextRef.current.currentTime, 0.025);
+      gainNodeRef.current.gain.setTargetAtTime(
+        clampedVolume * MAKEUP_GAIN_FACTOR,
+        audioContextRef.current.currentTime,
+        0.025,
+      );
       [audioRef.current, secondAudioRef.current].forEach((audio) => {
         if (audio) audio.volume = 1;
       });
@@ -431,6 +914,30 @@ export const useAudio = () => {
     setEqPresetState(presetName);
   }, []);
 
+  const setTempoPreset = React.useCallback((presetId) => {
+    const preset = TEMPO_PRESETS[presetId];
+    if (!preset) return;
+    tempoPresetRef.current = preset.id;
+    setTempoPresetState(preset.id);
+    try {
+      localStorage.setItem(TEMPO_PRESET_STORAGE_KEY, preset.id);
+    } catch {
+      // Ignore storage write errors.
+    }
+    [originalAudioRef.current, secondAudioRef.current].forEach((audio) => {
+      applyPlaybackTempoToAudio(audio, preset, preset.rate);
+    });
+    musicStore.getState().setPlaybackRate?.(preset.rate);
+    applyDspPresetNodes(preset.id, dspBypassRef.current);
+  }, [applyDspPresetNodes]);
+
+  const setDspBypass = React.useCallback((bypass) => {
+    const next = Boolean(bypass);
+    dspBypassRef.current = next;
+    setDspBypassState(next);
+    applyDspPresetNodes(tempoPresetRef.current, next);
+  }, [applyDspPresetNodes]);
+
   React.useEffect(() => {
     const primary = new Audio();
     primary.preload = "auto";
@@ -442,6 +949,122 @@ export const useAudio = () => {
     originalAudioRef.current = primary;
     secondAudioRef.current = secondary;
     activeDeckRef.current = primary;
+
+    const initialPreset = TEMPO_PRESETS[tempoPresetRef.current] || TEMPO_PRESETS.original;
+    if (initialPreset.id !== "original") {
+      musicStore.getState().setPlaybackRate?.(initialPreset.rate);
+    }
+    applyActiveTempoToDecks(initialPreset);
+
+    const maybeTriggerNextPrefetch = (audio) => {
+      const state = musicStore.getState();
+      if (!state.isPlaying || audio.paused || audio.ended || !state.currentSong || state.currentSong.local) {
+        lastTimeUpdateAtRef.current = 0;
+        return;
+      }
+      const now = performance.now();
+      if (lastTimeUpdateAtRef.current > 0) {
+        const deltaSec = Math.min(1.5, Math.max(0, (now - lastTimeUpdateAtRef.current) / 1000));
+        continuousPlaySecondsRef.current += deltaSec;
+      }
+      lastTimeUpdateAtRef.current = now;
+
+      if (continuousPlaySecondsRef.current <= PREFETCH_TRIGGER_SECONDS) return;
+      const nextSong = nextTrackForState(state);
+      if (!nextSong || nextSong.id === state.currentSong.id || nextSong.local || nextSong.isLive) return;
+
+      const resolvedNext = applyPinnedVersion(nextSong);
+      if (!resolvedNext?.url || resolvedNext.local) return;
+
+      const prefetchKey = `${state.currentSong.id}->${resolvedNext.id}:${resolvedNext.url}`;
+      if (prefetchedNextKeyRef.current === prefetchKey) return;
+
+      prefetchedNextKeyRef.current = prefetchKey;
+      prefetchAbortRef.current?.abort();
+      const controller = new AbortController();
+      prefetchAbortRef.current = controller;
+      prefetchTrackToCache(resolvedNext, {
+        signal: controller.signal,
+        wifiOnly: state.wifiOnlyAutoCache,
+      }).catch(() => {
+        // Prefetch failures are non-fatal.
+      });
+    };
+
+    const scheduleStallTimeout = (audio) => {
+      const state = musicStore.getState();
+      if (!state.isPlaying || audio.ended || recoveryLockRef.current) return;
+      if (stallStatusRef.current === "idle") {
+        updateStallState({
+          status: "buffering",
+          message: "Buffering stream...",
+          attempts: recoveryAttemptsRef.current,
+        });
+      }
+      if (stallTimerRef.current !== null) return;
+      stallTimerRef.current = window.setTimeout(() => {
+        stallTimerRef.current = null;
+        attemptStallRecovery("buffering_timeout");
+      }, STALL_BUFFER_TIMEOUT_MS);
+    };
+
+    const handleDeckWaiting = (event) => {
+      const audio = event.currentTarget;
+      if (audio !== activeDeckRef.current) return;
+      lastTimeUpdateAtRef.current = 0;
+      scheduleStallTimeout(audio);
+    };
+
+    const handleDeckPlaying = (event) => {
+      const audio = event.currentTarget;
+      if (audio !== activeDeckRef.current) return;
+      clearStallTimer();
+      if (!recoveryLockRef.current && stallStatusRef.current !== "idle") {
+        updateStallState({
+          status: "idle",
+          message: "",
+          attempts: recoveryAttemptsRef.current,
+        });
+      }
+    };
+
+    const handleDeckCanPlay = (event) => {
+      const audio = event.currentTarget;
+      if (audio !== activeDeckRef.current) return;
+      clearStallTimer();
+      if (!recoveryLockRef.current && (stallStatusRef.current === "buffering" || stallStatusRef.current === "recovering")) {
+        updateStallState({
+          status: "idle",
+          message: "",
+          attempts: recoveryAttemptsRef.current,
+        });
+      }
+    };
+
+    const handleDeckPause = (event) => {
+      const audio = event.currentTarget;
+      if (audio !== activeDeckRef.current) return;
+      clearStallTimer();
+      lastTimeUpdateAtRef.current = 0;
+    };
+
+    const handleDeckTimeUpdate = (event) => {
+      const audio = event.currentTarget;
+      if (audio !== activeDeckRef.current) return;
+      if (!audio.paused && audio.currentTime !== lastProgressTimeRef.current) {
+        lastProgressTimeRef.current = audio.currentTime;
+        clearStallTimer();
+        if (!recoveryLockRef.current && (stallStatusRef.current === "buffering" || stallStatusRef.current === "recovering")) {
+          updateStallState({
+            status: "idle",
+            message: "",
+            attempts: recoveryAttemptsRef.current,
+          });
+        }
+      }
+      maybeTriggerNextPrefetch(audio);
+    };
+
     const relayProgress = () => {
       if (activeDeckRef.current === secondary) {
         originalAudioRef.current?.dispatchEvent(new Event("timeupdate"));
@@ -465,22 +1088,39 @@ export const useAudio = () => {
       relayProgress();
       checkCrossfade();
     };
+    const handleSecondaryEnded = () => {
+      if (activeDeckRef.current === secondary) musicStore.getState().playNext();
+    };
     const handleDeckError = (event) => {
       const audio = event.currentTarget;
       if (audio === activeDeckRef.current) {
-        if (audio === secondary) musicStore.getState().playNext();
+        if (!musicStore.getState().currentSong) return;
+        // Intercept active deck error when not already recovering so Smart Stall Recovery
+        // tries alternative streams; allow bubble error listeners during active recovery loads.
+        if (!recoveryLockRef.current) {
+          event.stopImmediatePropagation();
+          attemptStallRecovery("media_error");
+        }
         return;
       }
       if (crossfadeRef.current?.incoming === audio) cancelCrossfade();
       event.stopImmediatePropagation();
     };
+
     secondary.addEventListener("timeupdate", relayAndCheck);
     primary.addEventListener("timeupdate", checkCrossfade);
-    secondary.addEventListener("ended", () => {
-      if (activeDeckRef.current === secondary) musicStore.getState().playNext();
-    });
+    secondary.addEventListener("ended", handleSecondaryEnded);
     primary.addEventListener("error", handleDeckError, true);
     secondary.addEventListener("error", handleDeckError, true);
+
+    [primary, secondary].forEach((deck) => {
+      deck.addEventListener("waiting", handleDeckWaiting);
+      deck.addEventListener("stalled", handleDeckWaiting);
+      deck.addEventListener("playing", handleDeckPlaying);
+      deck.addEventListener("canplay", handleDeckCanPlay);
+      deck.addEventListener("pause", handleDeckPause);
+      deck.addEventListener("timeupdate", handleDeckTimeUpdate);
+    });
 
     const onUserInteraction = async () => {
       setUserInteracted(true);
@@ -493,6 +1133,7 @@ export const useAudio = () => {
     ["touchstart", "touchend", "click", "keydown"].forEach((type) => {
       document.addEventListener(type, onUserInteraction, { once: true });
     });
+
     const unsubscribe = musicStore.subscribe((state, previousState) => {
       const wasCrossfadeOn = previousState.isRemixMode || Number(previousState.crossfadeSeconds) > 0;
       const isCrossfadeOn = state.isRemixMode || Number(state.crossfadeSeconds) > 0;
@@ -504,18 +1145,51 @@ export const useAudio = () => {
         cancelCrossfade();
       }
       if (state.playbackRate !== previousState.playbackRate) {
+        const preset = TEMPO_PRESETS[tempoPresetRef.current] || TEMPO_PRESETS.original;
         [originalAudioRef.current, secondAudioRef.current].forEach((audio) => {
-          if (audio) audio.playbackRate = state.playbackRate;
+          applyPlaybackTempoToAudio(audio, preset, state.playbackRate);
         });
       }
-      if (state.currentSong !== previousState.currentSong || state.queue !== previousState.queue) preloadNext();
+      if (state.currentSong?.id !== previousState.currentSong?.id || state.queue !== previousState.queue) {
+        prefetchAbortRef.current?.abort();
+        prefetchAbortRef.current = null;
+        prefetchedNextKeyRef.current = "";
+        if (state.currentSong?.id !== previousState.currentSong?.id) {
+          continuousPlaySecondsRef.current = 0;
+          lastTimeUpdateAtRef.current = 0;
+          setActiveOfflineTrackId(state.currentSong?.id || null);
+          resetRecoveryForNewTrack(state.currentSong);
+        }
+        applyActiveTempoToDecks();
+        preloadNext();
+      }
     });
     preloadNext();
 
     return () => {
       unsubscribe();
+      clearStallTimer();
+      prefetchAbortRef.current?.abort();
+      prefetchAbortRef.current = null;
+      recoveryAbortRef.current?.abort();
+      recoveryAbortRef.current = null;
+      recoveryLockRef.current = false;
+      setActiveOfflineTrackId(null);
+
+      secondary.removeEventListener("timeupdate", relayAndCheck);
+      primary.removeEventListener("timeupdate", checkCrossfade);
+      secondary.removeEventListener("ended", handleSecondaryEnded);
       primary.removeEventListener("error", handleDeckError, true);
       secondary.removeEventListener("error", handleDeckError, true);
+      [primary, secondary].forEach((deck) => {
+        deck.removeEventListener("waiting", handleDeckWaiting);
+        deck.removeEventListener("stalled", handleDeckWaiting);
+        deck.removeEventListener("playing", handleDeckPlaying);
+        deck.removeEventListener("canplay", handleDeckCanPlay);
+        deck.removeEventListener("pause", handleDeckPause);
+        deck.removeEventListener("timeupdate", handleDeckTimeUpdate);
+      });
+
       ["touchstart", "touchend", "click", "keydown"].forEach((type) => {
         document.removeEventListener(type, onUserInteraction);
       });
@@ -528,18 +1202,38 @@ export const useAudio = () => {
         releaseOfflineAudioObjectUrl(offlineSourceUrlRef.current);
         offlineSourceUrlRef.current = "";
       }
-      audioContextRef.current?.close();
+      audioContextRef.current?.close?.().catch(() => {});
       audioContextRef.current = null;
       audioRef.current = null;
+      originalAudioRef.current = null;
       secondAudioRef.current = null;
       activeDeckRef.current = null;
       sourceNodesRef.current = [];
       deckGainsRef.current = [];
       deckBassFiltersRef.current = [];
       eqNodesRef.current = [];
+      warmBassFilterRef.current = null;
+      lofiLowpassRef.current = null;
+      lofiShaperRef.current = null;
+      brillianceFilterRef.current = null;
+      warmTapeCurveRef.current = null;
       analyserNodeRef.current = null;
+      compressorNodeRef.current = null;
+      gainNodeRef.current = null;
     };
-  }, [beginCrossfade, cancelCrossfade, initializeWebAudio, nextTrackForState, preloadNext, resumeAudioContext]);
+  }, [
+    applyActiveTempoToDecks,
+    attemptStallRecovery,
+    beginCrossfade,
+    cancelCrossfade,
+    clearStallTimer,
+    initializeWebAudio,
+    nextTrackForState,
+    preloadNext,
+    resetRecoveryForNewTrack,
+    resumeAudioContext,
+    updateStallState,
+  ]);
 
   return {
     audioRef,
@@ -561,6 +1255,13 @@ export const useAudio = () => {
     eqLabels: EQ_LABELS,
     setEqBand,
     setEqPreset,
+    tempoPreset,
+    tempoPresets: Object.values(TEMPO_PRESETS),
+    setTempoPreset,
+    dspBypass,
+    setDspBypass,
+    stallRecoveryState,
+    retryCurrentTrack,
     crossfadeProgress,
     analyserNode: analyserNodeRef.current,
   };

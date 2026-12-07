@@ -4,6 +4,7 @@ import Topbar from "./components/Topbar.jsx";
 import SearchArea from "./components/SearchArea.jsx";
 import PlayerBar from "./components/PlayerBar.jsx";
 import OfflinePinButton from "./components/OfflinePinButton.jsx";
+import AiAssistantDrawer from "./components/AiAssistantDrawer.jsx";
 import {
   AlbumDetailModal,
   AlbumShelf,
@@ -22,6 +23,7 @@ import {
   getBestOfYear,
   getFeedDateKey,
   getLiveRadioStations,
+  getMovieSoundtracksByLanguage,
   searchSongs,
   getTopCharts,
 } from "./api.js";
@@ -30,6 +32,8 @@ import {
   cacheTrackForOffline,
   getOfflineCacheStats,
   getOfflineTracks,
+  isCellularConnection,
+  isSaveDataEnabled,
   subscribeOfflineCache,
 } from "./utils/offlineCache.js";
 import {
@@ -37,7 +41,15 @@ import {
   CROSSFADE_OPTIONS,
   MINI_PLAYER_LAYOUTS,
   OFFLINE_LIMIT_OPTIONS,
+  generateSmartMixes,
 } from "./utils/meldEngine.js";
+import {
+  DISCOVERY_LANGUAGES,
+  MOVIE_COLLECTIONS,
+  classifyTrackPlayability,
+  groupMovieSoundtracks,
+  isPlayableTrack,
+} from "./utils/discoveryEngine.js";
 
 const App = () => {
   // Theme state
@@ -78,10 +90,16 @@ const App = () => {
   const [offlineSongs, setOfflineSongs] = React.useState([]);
   const [offlineStats, setOfflineStats] = React.useState({ total: 0, pinned: 0, unpinned: 0 });
   const [isSettingsOpen, setIsSettingsOpen] = React.useState(false);
+  const [smartMixSeed, setSmartMixSeed] = React.useState(() => Math.floor(Math.random() * 100000) + 1);
+  const [discoveryLanguageFilter, setDiscoveryLanguageFilter] = React.useState("all");
+  const [activeMovieCollection, setActiveMovieCollection] = React.useState("telugu-movies");
+  const [movieCollectionSoundtracks, setMovieCollectionSoundtracks] = React.useState([]);
+  const [isMovieCollectionLoading, setIsMovieCollectionLoading] = React.useState(false);
+  const [selectedSoundtrack, setSelectedSoundtrack] = React.useState(null);
   const feedDateRef = React.useRef(localStorage.getItem("nishu_feed_date"));
   const hiddenAtRef = React.useRef(null);
-  const failedTrackIdsRef = React.useRef(new Set());
   const autoCachedTrackIdsRef = React.useRef(new Set());
+  const telemetryRecordedTokensRef = React.useRef(new Set());
 
   const refreshHomeFeed = React.useCallback(() => {
     const dateKey = getFeedDateKey();
@@ -107,6 +125,7 @@ const App = () => {
   // Player state
   const {
     currentSong,
+    queue,
     isPlaying,
     volume,
     playbackRate,
@@ -127,6 +146,7 @@ const App = () => {
     exploreHasMore,
     isExploreLoading,
     isExploreLoadingMore,
+    catalogPoolTracks,
     catalogPoolCount,
     isPoolHydrating,
     featuredAlbums,
@@ -145,11 +165,18 @@ const App = () => {
     languageRefreshKey,
     freeMusicSongs,
     activeLanguage,
+    playlists,
+    playbackSessionToken,
     accentPreset,
     miniPlayerLayout,
     autoCacheLiked,
+    wifiOnlyAutoCache,
+    autoSkipOnFailure,
     offlineStorageLimit,
     crossfadeSeconds,
+    discoveryPreferences,
+    discoveryState,
+    isDiscoverySyncing,
     playNext,
     playPrevious,
     togglePlayPause,
@@ -157,7 +184,14 @@ const App = () => {
     skipFailedTrack,
     setProgress,
     setVolume,
+    toggleShuffle,
+    toggleRepeat,
     playSong,
+    addToQueue,
+    clearQueue,
+    savePlaylist,
+    deletePlaylist,
+    recordTelemetryPlay,
     fetchTrending,
     fetchNewReleases,
     fetchLatestReleases,
@@ -179,9 +213,14 @@ const App = () => {
     setAccentPreset,
     setMiniPlayerLayout,
     setAutoCacheLiked,
+    setWifiOnlyAutoCache,
+    setAutoSkipOnFailure,
     setOfflineStorageLimit,
     setCrossfadeSeconds,
     clearUnpinnedOfflineCache,
+    syncDailyDiscovery,
+    updateDiscoveryPreferences,
+    dismissReleaseNotification,
   } = useMusicStoreWithActions();
 
   // Audio functionality
@@ -203,6 +242,13 @@ const App = () => {
     eqLabels,
     setEqBand,
     setEqPreset,
+    tempoPreset,
+    tempoPresets,
+    setTempoPreset,
+    dspBypass,
+    setDspBypass,
+    stallRecoveryState,
+    retryCurrentTrack,
   } = useAudio();
 
   React.useEffect(() => {
@@ -568,17 +614,66 @@ const App = () => {
   }, [volume, setAudioVolume]);
 
   React.useEffect(() => {
-    if (audioRef.current) audioRef.current.playbackRate = playbackRate;
-  }, [audioRef, playbackRate, currentSong]);
+    if (audioRef.current && tempoPreset === "original") {
+      audioRef.current.playbackRate = playbackRate;
+    }
+  }, [audioRef, playbackRate, tempoPreset, currentSong]);
 
   React.useEffect(() => {
     if (!isPlaying || !currentSong || currentSong.local || !currentSong.duration) return;
     if (progress * currentSong.duration < 15 || autoCachedTrackIdsRef.current.has(currentSong.id)) return;
     autoCachedTrackIdsRef.current.add(currentSong.id);
+    if (wifiOnlyAutoCache && (isCellularConnection() || isSaveDataEnabled())) return;
     cacheTrackForOffline(currentSong).catch((error) => {
       console.warn("Could not auto-cache listened track:", error);
     });
-  }, [currentSong, isPlaying, progress]);
+  }, [currentSong, isPlaying, progress, wifiOnlyAutoCache]);
+
+  // Phase 4A: Increment local IndexedDB playCount & lastPlayedAt only after meaningful playback
+  React.useEffect(() => {
+    if (!isPlaying || !currentSong || currentSong.local || !playbackSessionToken) return;
+    if (telemetryRecordedTokensRef.current.has(playbackSessionToken)) return;
+    const elapsed = (Number(currentSong.duration) || 0) * progress;
+    const isMeaningful = elapsed >= 10 || (Number(currentSong.duration) > 0 && progress >= 0.35);
+    if (!isMeaningful) return;
+    telemetryRecordedTokensRef.current.add(playbackSessionToken);
+    if (telemetryRecordedTokensRef.current.size > 200) {
+      const oldest = telemetryRecordedTokensRef.current.values().next().value;
+      telemetryRecordedTokensRef.current.delete(oldest);
+    }
+    recordTelemetryPlay(currentSong, playbackSessionToken);
+  }, [currentSong, isPlaying, playbackSessionToken, progress, recordTelemetryPlay]);
+
+  // Phase 9B: Sync daily releases on launch and periodically while active
+  React.useEffect(() => {
+    void syncDailyDiscovery({ force: false });
+    const timer = window.setInterval(() => {
+      if (navigator.onLine !== false) {
+        void syncDailyDiscovery({ force: false });
+      }
+    }, 30 * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, [syncDailyDiscovery]);
+
+  // Load movie collection tracks when Movie Music section or selected collection changes
+  React.useEffect(() => {
+    if (activeNav !== "movie-music") return undefined;
+    let active = true;
+    setIsMovieCollectionLoading(true);
+    getMovieSoundtracksByLanguage(activeMovieCollection, 48)
+      .then((tracks) => {
+        if (!active) return;
+        setMovieCollectionSoundtracks(groupMovieSoundtracks(tracks, activeMovieCollection));
+      })
+      .catch((error) => {
+        console.warn("Could not load movie soundtrack collection:", error);
+        if (active) setMovieCollectionSoundtracks([]);
+      })
+      .finally(() => {
+        if (active) setIsMovieCollectionLoading(false);
+      });
+    return () => { active = false; };
+  }, [activeNav, activeMovieCollection]);
 
   React.useEffect(() => {
     const mediaSession = navigator.mediaSession;
@@ -642,44 +737,19 @@ const App = () => {
     }
   }, [setProgress, audioRef]);
 
-  // Listen to audio progress and events
+  // Listen to audio progress and events (stall/error recovery is handled by useAudio)
   React.useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return;
 
     audio.addEventListener("timeupdate", handleAudioProgress);
     audio.addEventListener("ended", playNext);
-    const handleAudioError = () => {
-      const error = audio.error;
-      console.warn("Playback failed for current track, skipping...", error?.message);
-      if (audio.dataset.nativeFallback === "true") return;
-      skipFailedTrack();
-    };
-    let watchdog;
-    const handleCanPlay = () => {
-      window.clearTimeout(watchdog);
-      if (currentSong?.id) failedTrackIdsRef.current.delete(currentSong.id);
-      delete audio.dataset.nativeFallback;
-    };
-    audio.addEventListener("canplay", handleCanPlay);
-    audio.addEventListener("error", handleAudioError);
-    if (currentSong?.id && currentSong.url) {
-      watchdog = window.setTimeout(() => {
-        if (failedTrackIdsRef.current.has(currentSong.id)) return;
-        failedTrackIdsRef.current.add(currentSong.id);
-        console.warn(`Track did not become playable within 6 seconds: ${currentSong.title}`);
-        skipFailedTrack();
-      }, 6000);
-    }
 
     return () => {
-      window.clearTimeout(watchdog);
       audio.removeEventListener("timeupdate", handleAudioProgress);
       audio.removeEventListener("ended", playNext);
-      audio.removeEventListener("error", handleAudioError);
-      audio.removeEventListener("canplay", handleCanPlay);
     };
-  }, [audioRef, handleAudioProgress, playNext, skipFailedTrack, currentSong]);
+  }, [audioRef, handleAudioProgress, playNext]);
 
   // Handle seeking - only when initiated by user manually in the UI
   // The store's setProgress action should potentially distinguish between 
@@ -751,6 +821,108 @@ const App = () => {
     setSelectedAlbum(null);
   };
 
+  const offlineTrackIds = React.useMemo(
+    () => new Set(offlineSongs.map((song) => song.id).filter(Boolean)),
+    [offlineSongs],
+  );
+
+  const smartMixes = React.useMemo(
+    () => generateSmartMixes({
+      catalogTracks: catalogPoolTracks,
+      favoriteSongs,
+      history,
+      offlineTrackIds,
+      shuffleSeed: smartMixSeed,
+    }),
+    [catalogPoolTracks, favoriteSongs, history, offlineTrackIds, smartMixSeed],
+  );
+
+  const handleAssistantAction = React.useCallback((action) => {
+    if (!action?.type) return;
+    switch (action.type) {
+      case "PLAY":
+        if (action.tracks?.length) playSong(action.tracks[0], action.tracks);
+        else if (currentSong && !isPlaying) togglePlayPause();
+        break;
+      case "PAUSE":
+        pausePlayback();
+        break;
+      case "RESUME":
+        if (currentSong && !isPlaying) togglePlayPause();
+        break;
+      case "SKIP":
+        playNext();
+        break;
+      case "PREVIOUS":
+        playPrevious();
+        break;
+      case "SET_VOLUME":
+        setVolume(action.volume);
+        break;
+      case "TOGGLE_SHUFFLE":
+        toggleShuffle();
+        break;
+      case "TOGGLE_REPEAT":
+        toggleRepeat();
+        break;
+      case "ADD_TO_QUEUE":
+        if (action.tracks?.length) addToQueue(action.tracks);
+        break;
+      case "CLEAR_QUEUE":
+        clearQueue();
+        break;
+      case "PLAY_ARTIST":
+      case "PLAY_ALBUM":
+        if (action.tracks?.length) playSong(action.tracks[0], action.tracks);
+        break;
+      case "SET_TEMPO_PRESET":
+        if (action.preset) setTempoPreset(action.preset);
+        break;
+      case "TOGGLE_EQ":
+        if (action.enabled === false) {
+          setEqPreset("Flat");
+          setDspBypass(true);
+        } else {
+          setDspBypass(false);
+          if (action.preset) setEqPreset(action.preset);
+        }
+        break;
+      case "SEARCH_NEW_RELEASES":
+        if (action.language) setDiscoveryLanguageFilter(action.language);
+        if (action.tracks?.length) playSong(action.tracks[0], action.tracks);
+        break;
+      case "GENERATE_PLAYLIST":
+        if (action.autoPlay && action.tracks?.length) {
+          playSong(action.tracks[0], action.tracks);
+        }
+        break;
+      case "SAVE_PLAYLIST":
+        if (action.tracks?.length) {
+          savePlaylist({ title: action.title, description: action.description, tracks: action.tracks });
+        }
+        break;
+      default:
+        break;
+    }
+  }, [
+    addToQueue,
+    clearQueue,
+    currentSong,
+    isPlaying,
+    pausePlayback,
+    playNext,
+    playPrevious,
+    playSong,
+    savePlaylist,
+    setDspBypass,
+    setEqPreset,
+    setTempoPreset,
+    setVolume,
+    togglePlayPause,
+    toggleRepeat,
+    toggleShuffle,
+  ]);
+
   const renderHomeFeed = () => {
     const spotlightTracks = latestReleases.length
       ? latestReleases
@@ -764,6 +936,26 @@ const App = () => {
     const hour = new Date().getHours();
     const greeting = hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening";
     const quickPicks = [...new Map([...latestReleases, ...trendingSongs].map((song) => [song.id, song])).values()].slice(0, 6);
+
+    const favoriteArtistSet = new Set(
+      [
+        ...(favoriteSongs || []).map((s) => s.artist),
+        ...(tasteProfile?.preferredArtists || []),
+      ]
+        .filter(Boolean)
+        .map((name) => String(name).trim().toLowerCase()),
+    );
+    const favoriteArtistDrops = [...new Map(
+      [...(discoveryState?.recentlyReleased || []), ...latestReleases, ...catalogPoolTracks]
+        .filter((song) => song?.url && favoriteArtistSet.has(String(song.artist || "").trim().toLowerCase()))
+        .map((song) => [song.id, song]),
+    ).values()].slice(0, 20);
+    const recentlyAddedCatalog = [...catalogPoolTracks]
+      .sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0))
+      .slice(0, 20);
+    const visibleNotifications = discoveryPreferences?.releaseNotificationsEnabled
+      ? (discoveryState?.notifications || [])
+      : [];
 
     return (
       <div className="home-feed">
@@ -782,7 +974,7 @@ const App = () => {
             >
               {isStartingRemix ? "Starting remix..." : `▶ Non-Stop ${languageLabel} Remix`}
             </button>
-            <button type="button" className="refresh-feed-button" onClick={refreshHomeFeed}>
+            <button type="button" className="refresh-feed-button" onClick={() => { refreshHomeFeed(); void syncDailyDiscovery({ force: true }); }}>
               <span aria-hidden="true">↻</span>
               Refresh Feed
             </button>
@@ -797,6 +989,23 @@ const App = () => {
           </div>
           {remixError && <p className="remix-error" role="alert">{remixError}</p>}
         </header>
+        {visibleNotifications.length > 0 && (
+          <div className="release-notifications-banner" role="region" aria-label="New release alerts">
+            {visibleNotifications.slice(0, 2).map((item) => (
+              <div className="release-notification-pill" key={item.id}>
+                <span aria-hidden="true">✦</span>
+                <span>{item.message}</span>
+                <button
+                  type="button"
+                  onClick={() => dismissReleaseNotification(item.id)}
+                  aria-label="Dismiss notification"
+                >
+                  ×
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
         {isTastePickerOpen && (
           <TastePreferencePicker
             preferences={tastePreferences}
@@ -807,6 +1016,13 @@ const App = () => {
             onClose={() => setIsTastePickerOpen(false)}
           />
         )}
+        <SmartMixesSection
+          mixes={smartMixes}
+          onPlayMix={(mix) => {
+            if (mix?.tracks?.length) playSong(mix.tracks[0], mix.tracks);
+          }}
+          onShuffleSeed={() => setSmartMixSeed((seed) => seed + 1)}
+        />
         <QuickPickGrid
           songs={quickPicks}
           currentSong={currentSong}
@@ -814,6 +1030,26 @@ const App = () => {
           loading={isLatestReleasesLoading || isTrendingLoading}
           onPlay={(song) => playSong(song, quickPicks)}
           onOpenMusician={openMusician}
+        />
+        <NewMusicTodaySection
+          discoveryState={discoveryState}
+          isSyncing={isDiscoverySyncing}
+          languageFilter={discoveryLanguageFilter}
+          onChangeLanguage={setDiscoveryLanguageFilter}
+          onRefresh={() => syncDailyDiscovery({ force: true })}
+          onPlay={(song, list) => playSong(song, list)}
+          onAddToQueue={addToQueue}
+          onOpenMusician={openMusician}
+        />
+        <MovieSoundtracksSection
+          title="Latest Soundtracks & Movie Music"
+          subtitle="Grouped by movie, composer, singers, and language"
+          soundtracks={discoveryState?.movieSoundtracks || []}
+          loading={isDiscoverySyncing && !(discoveryState?.movieSoundtracks || []).length}
+          onPlayAll={(soundtrack) => soundtrack?.tracks?.length && playSong(soundtrack.tracks[0], soundtrack.tracks)}
+          onAddToQueue={(soundtrack) => soundtrack?.tracks?.length && addToQueue(soundtrack.tracks)}
+          onInspect={setSelectedSoundtrack}
+          onViewAll={() => setActiveNav("movie-music")}
         />
         <section className="shelf-section spotlight-shelf" aria-label="Featured spotlight">
           <FeaturedSpotlight
@@ -833,6 +1069,42 @@ const App = () => {
           onOpenAlbum={openAlbum}
           sectionId="latest-drops"
         />
+        {(discoveryState?.trendingMovieSongs || []).length > 0 && (
+          <TrackCarousel
+            title="Trending Movie Songs"
+            subtitle="Playable soundtrack highlights across Telugu, Tamil, Hindi & global cinema"
+            songs={discoveryState.trendingMovieSongs}
+            loading={false}
+            onPlay={(song) => playSong(song, discoveryState.trendingMovieSongs)}
+            onOpenMusician={openMusician}
+            onOpenAlbum={openAlbum}
+            sectionId="trending-movie-songs"
+          />
+        )}
+        {favoriteArtistDrops.length > 0 && (
+          <TrackCarousel
+            title="New from Your Favourite Artists"
+            subtitle="Fresh tracks matching your liked & preferred artists"
+            songs={favoriteArtistDrops}
+            loading={false}
+            onPlay={(song) => playSong(song, favoriteArtistDrops)}
+            onOpenMusician={openMusician}
+            onOpenAlbum={openAlbum}
+            sectionId="favorite-artist-drops"
+          />
+        )}
+        {recentlyAddedCatalog.length > 0 && (
+          <TrackCarousel
+            title="Recently Added to Catalog"
+            subtitle="Indexed locally in IndexedDB for instant offline search"
+            songs={recentlyAddedCatalog}
+            loading={false}
+            onPlay={(song) => playSong(song, recentlyAddedCatalog)}
+            onOpenMusician={openMusician}
+            onOpenAlbum={openAlbum}
+            sectionId="recently-added-catalog"
+          />
+        )}
         <AlbumShelf albums={featuredAlbums} loading={isAlbumsLoading} onOpenAlbum={openAlbum} onOpenMusician={openMusician} />
         <MusicianShelf musicians={featuredMusicians} loading={isMusiciansLoading} onOpenMusician={openMusician} />
         <TrackCarousel
@@ -1063,12 +1335,61 @@ const App = () => {
             emptyMessage="Pin a track or listen for 15 seconds to save it for offline playback."
           />
         );
+      case "movie-music":
+        return (
+          <div className="page-content">
+            <div className="page-heading page-heading-row">
+              <div>
+                <p className="eyebrow">CINEMA SOUNDTRACKS &amp; COMPOSERS</p>
+                <h1 className="section-title">Movie Music Discovery</h1>
+              </div>
+              <button
+                type="button"
+                className="refresh-feed-button"
+                onClick={() => syncDailyDiscovery({ force: true })}
+                disabled={isDiscoverySyncing}
+              >
+                <span aria-hidden="true">↻</span>
+                {isDiscoverySyncing ? "Syncing..." : "Refresh Releases"}
+              </button>
+            </div>
+            <div className="era-filter-row" role="group" aria-label="Movie soundtrack collections">
+              {MOVIE_COLLECTIONS.map((col) => (
+                <button
+                  type="button"
+                  key={col.id}
+                  className={`era-chip ${activeMovieCollection === col.id ? "active" : ""}`}
+                  aria-pressed={activeMovieCollection === col.id}
+                  onClick={() => setActiveMovieCollection(col.id)}
+                >
+                  {col.label}
+                </button>
+              ))}
+            </div>
+            <MovieSoundtracksSection
+              title={MOVIE_COLLECTIONS.find((c) => c.id === activeMovieCollection)?.label || "Movie Soundtracks"}
+              subtitle="Playable soundtracks & preview-verified film albums"
+              soundtracks={movieCollectionSoundtracks}
+              loading={isMovieCollectionLoading}
+              onPlayAll={(soundtrack) => soundtrack?.tracks?.length && playSong(soundtrack.tracks[0], soundtrack.tracks)}
+              onAddToQueue={(soundtrack) => soundtrack?.tracks?.length && addToQueue(soundtrack.tracks)}
+              onInspect={setSelectedSoundtrack}
+            />
+          </div>
+        );
       case "liked":
         return <SongListView title="Library · Liked Songs" songs={favoriteSongs} onPlay={(s) => playSong(s, favoriteSongs)} onOpenMusician={openMusician} onOpenAlbum={openAlbum} />;
       case "library": {
         const libraryContent = {
           liked: <SongListView title="Liked Songs" songs={favoriteSongs} onPlay={(s) => playSong(s, favoriteSongs)} onOpenMusician={openMusician} onOpenAlbum={openAlbum} />,
-          offline: <SongListView title="Offline Ready" songs={offlineSongs} onPlay={(s) => playSong(s, offlineSongs)} onOpenMusician={openMusician} onOpenAlbum={openAlbum} emptyMessage="Pin a track or listen for 15 seconds to save it for offline playback." />,
+          offline: <SongListView title="Offline Ready" songs={offlineSongs} onPlay={(song) => playSong(song, offlineSongs)} onOpenMusician={openMusician} onOpenAlbum={openAlbum} emptyMessage="Pin a track or listen for 15 seconds to save it for offline playback." />,
+          playlists: (
+            <SavedPlaylistsView
+              playlists={playlists}
+              onPlayPlaylist={(pl) => pl?.tracks?.length && playSong(pl.tracks[0], pl.tracks)}
+              onDeletePlaylist={deletePlaylist}
+            />
+          ),
           history: <SongListView title="Recently Played" songs={history} onPlay={(s) => playSong(s, history)} onOpenMusician={openMusician} onOpenAlbum={openAlbum} />,
         };
         return (
@@ -1081,7 +1402,7 @@ const App = () => {
               <CatalogPoolBadge count={catalogPoolCount} isHydrating={isPoolHydrating} onClick={() => setActiveNav("explore")} />
             </div>
             <div className="library-tabs" role="tablist" aria-label="Library sections">
-              {[["liked", "Liked"], ["offline", "Offline Ready"], ["history", "History"]].map(([id, label]) => (
+              {[["liked", "Liked"], ["offline", "Offline Ready"], ["playlists", "Playlists"], ["history", "History"]].map(([id, label]) => (
                 <button
                   type="button"
                   role="tab"
@@ -1094,6 +1415,7 @@ const App = () => {
                 >
                   {label}
                   {id === "offline" && <span>{offlineSongs.length}</span>}
+                  {id === "playlists" && <span>{playlists.length}</span>}
                 </button>
               ))}
             </div>
@@ -1145,6 +1467,7 @@ const App = () => {
           {[
             ["home", "Home"],
             ["explore", "All Songs"],
+            ["movie-music", "Movies"],
             ["latest", "Latest"],
             ["top-charts", "Charts"],
             ["radio", "Live Radio"],
@@ -1244,6 +1567,15 @@ const App = () => {
         </div>
       )}
 
+      {selectedSoundtrack && (
+        <MovieSoundtrackModal
+          soundtrack={selectedSoundtrack}
+          onClose={() => setSelectedSoundtrack(null)}
+          onPlayTrack={(track, list) => playSong(track, list)}
+          onAddToQueue={addToQueue}
+        />
+      )}
+
       {isSettingsOpen && (
         <CustomizeSettingsModal
           theme={theme}
@@ -1254,6 +1586,12 @@ const App = () => {
           onSelectLayout={setMiniPlayerLayout}
           autoCacheLiked={autoCacheLiked}
           onToggleAutoCache={setAutoCacheLiked}
+          wifiOnlyAutoCache={wifiOnlyAutoCache}
+          onToggleWifiOnly={setWifiOnlyAutoCache}
+          autoSkipOnFailure={autoSkipOnFailure}
+          onToggleAutoSkip={setAutoSkipOnFailure}
+          discoveryPreferences={discoveryPreferences}
+          onUpdateDiscoveryPreferences={updateDiscoveryPreferences}
           offlineStorageLimit={offlineStorageLimit}
           onChangeOfflineLimit={setOfflineStorageLimit}
           offlineStats={offlineStats}
@@ -1263,6 +1601,24 @@ const App = () => {
           onClose={() => setIsSettingsOpen(false)}
         />
       )}
+
+      <AiAssistantDrawer
+        appState={{
+          currentSong,
+          isPlaying,
+          queue,
+          activeLanguage,
+          tempoPreset,
+          favoriteSongs,
+          history,
+        }}
+        smartMixes={smartMixes}
+        discoveryState={discoveryState}
+        offlineTracks={offlineSongs}
+        onExecuteAction={handleAssistantAction}
+        onSavePlaylist={savePlaylist}
+        onPlayPlaylist={(pl) => pl?.tracks?.length && playSong(pl.tracks[0], pl.tracks)}
+      />
 
       <div className="player-area">
         <PlayerBar
@@ -1276,6 +1632,13 @@ const App = () => {
           eqLabels={eqLabels}
           setEqBand={setEqBand}
           setEqPreset={setEqPreset}
+          tempoPreset={tempoPreset}
+          tempoPresets={tempoPresets}
+          setTempoPreset={setTempoPreset}
+          dspBypass={dspBypass}
+          setDspBypass={setDspBypass}
+          stallRecoveryState={stallRecoveryState}
+          retryCurrentTrack={retryCurrentTrack}
           onSeek={seek}
           onOpenMusician={openMusician}
           onOpenAlbum={openAlbum}
@@ -1724,6 +2087,12 @@ const CustomizeSettingsModal = ({
   onSelectLayout,
   autoCacheLiked,
   onToggleAutoCache,
+  wifiOnlyAutoCache,
+  onToggleWifiOnly,
+  autoSkipOnFailure,
+  onToggleAutoSkip,
+  discoveryPreferences,
+  onUpdateDiscoveryPreferences,
   offlineStorageLimit,
   onChangeOfflineLimit,
   offlineStats,
@@ -1734,6 +2103,30 @@ const CustomizeSettingsModal = ({
 }) => {
   const [cacheNotice, setCacheNotice] = React.useState("");
   const [clearing, setClearing] = React.useState(false);
+
+  const networkInfoAvailable = typeof navigator !== "undefined" && Boolean(navigator.connection);
+  const cellularNow = isCellularConnection();
+  const saveDataNow = isSaveDataEnabled();
+  const networkNote = saveDataNow
+    ? "Data Saver active — N+1 prefetching is paused."
+    : cellularNow
+      ? "Cellular connection detected — Wi-Fi Only protects mobile data."
+      : networkInfoAvailable
+        ? "Pauses N+1 background prefetching on cellular or Data Saver."
+        : "Network type API unavailable in this browser — enable to prevent prefetching on unknown connections.";
+
+  const preferredDiscoveryLangs = discoveryPreferences?.languages || ["telugu", "tamil", "hindi", "english"];
+  const toggleDiscoveryLanguage = (langId) => {
+    const exists = preferredDiscoveryLangs.includes(langId);
+    const nextLangs = exists
+      ? preferredDiscoveryLangs.filter((id) => id !== langId)
+      : [...preferredDiscoveryLangs, langId];
+    if (!nextLangs.length) return;
+    onUpdateDiscoveryPreferences({
+      ...discoveryPreferences,
+      languages: nextLangs,
+    });
+  };
 
   React.useEffect(() => {
     const previousOverflow = document.body.style.overflow;
@@ -1879,6 +2272,32 @@ const CustomizeSettingsModal = ({
               />
             </label>
 
+            <label className="settings-toggle-row">
+              <span>
+                <strong>Wi-Fi Only Auto-Cache</strong>
+                <small>{networkNote}</small>
+              </span>
+              <input
+                type="checkbox"
+                checked={Boolean(wifiOnlyAutoCache)}
+                onChange={(event) => onToggleWifiOnly(event.target.checked)}
+                aria-label="Wi-Fi Only Auto-Cache"
+              />
+            </label>
+
+            <label className="settings-toggle-row">
+              <span>
+                <strong>Auto-Skip on Stream Failure</strong>
+                <small>Automatically advance to Up Next if all same-track recovery attempts fail</small>
+              </span>
+              <input
+                type="checkbox"
+                checked={Boolean(autoSkipOnFailure)}
+                onChange={(event) => onToggleAutoSkip(event.target.checked)}
+                aria-label="Auto-Skip on Stream Failure"
+              />
+            </label>
+
             <div className="settings-slider-block">
               <div className="settings-slider-label">
                 <label htmlFor="offline-limit-slider">Offline Storage Limit</label>
@@ -1924,6 +2343,46 @@ const CustomizeSettingsModal = ({
           <section className="settings-card">
             <div className="settings-card-head">
               <div>
+                <h3>Daily New Releases &amp; Alerts</h3>
+                <p>Choose your discovery languages and optional release alerts</p>
+              </div>
+            </div>
+            <label className="settings-toggle-row">
+              <span>
+                <strong>Release Notifications</strong>
+                <small>Show in-app alerts when new movie soundtracks or singles arrive</small>
+              </span>
+              <input
+                type="checkbox"
+                checked={Boolean(discoveryPreferences?.releaseNotificationsEnabled)}
+                onChange={(event) => onUpdateDiscoveryPreferences({
+                  ...discoveryPreferences,
+                  releaseNotificationsEnabled: event.target.checked,
+                })}
+                aria-label="Release Notifications"
+              />
+            </label>
+            <div className="settings-tick-row settings-lang-pills" role="group" aria-label="Preferred discovery languages">
+              {DISCOVERY_LANGUAGES.map((lang) => {
+                const active = preferredDiscoveryLangs.includes(lang.id);
+                return (
+                  <button
+                    type="button"
+                    key={lang.id}
+                    className={active ? "active" : ""}
+                    aria-pressed={active}
+                    onClick={() => toggleDiscoveryLanguage(lang.id)}
+                  >
+                    {lang.label}
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          <section className="settings-card">
+            <div className="settings-card-head">
+              <div>
                 <h3>Non-Stop DJ Crossfade</h3>
                 <p>Blend tracks smoothly at the end of every song</p>
               </div>
@@ -1961,5 +2420,326 @@ const CustomizeSettingsModal = ({
     </div>
   );
 };
+
+const SmartMixesSection = ({ mixes = [], onPlayMix, onShuffleSeed }) => (
+  <section className="shelf-section smart-mixes-section" aria-label="Smart Mixes">
+    <div className="shelf-heading">
+      <div>
+        <h2>Smart Mixes · Offline Telemetry</h2>
+        <p>Built locally from your listening counts, favorites, and unheard catalog gems</p>
+      </div>
+      <div className="charts-actions">
+        <button type="button" className="text-link" onClick={onShuffleSeed}>
+          ↻ Refresh Mixes
+        </button>
+      </div>
+    </div>
+    <div className="smart-mixes-grid">
+      {mixes.map((mix) => (
+        <article className={`smart-mix-card mix-${mix.id}`} key={mix.id}>
+          <div className="smart-mix-art">
+            <CoverImage src={mix.artwork} alt="" loading="lazy" />
+            <span className="smart-mix-badge">{mix.badge}</span>
+          </div>
+          <div className="smart-mix-body">
+            <h3>{mix.title}</h3>
+            <p>{mix.description}</p>
+            <div className="smart-mix-footer">
+              <span className="smart-mix-count">
+                {mix.count > 0 ? `${mix.count} tracks` : mix.emptyMessage}
+              </span>
+              <button
+                type="button"
+                className="smart-mix-play-btn"
+                disabled={!mix.count}
+                onClick={() => onPlayMix(mix)}
+                aria-label={`Play ${mix.title}`}
+              >
+                ▶ Play
+              </button>
+            </div>
+          </div>
+        </article>
+      ))}
+    </div>
+  </section>
+);
+
+const formatSyncTimestamp = (timestamp) => {
+  if (!timestamp) return "Not synced yet";
+  try {
+    return new Date(timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  } catch {
+    return "Recently";
+  }
+};
+
+const PLAYABILITY_LABELS = {
+  full: "Full Stream",
+  preview: "30s Preview",
+  external: "External Link",
+  unavailable: "Unavailable",
+};
+
+const NewMusicTodaySection = ({
+  discoveryState,
+  isSyncing,
+  languageFilter,
+  onChangeLanguage,
+  onRefresh,
+  onPlay,
+  onAddToQueue,
+  onOpenMusician,
+}) => {
+  const allDiscovered = [
+    ...(discoveryState?.newReleasesToday || []),
+    ...(discoveryState?.recentlyReleased || []),
+  ];
+  const uniqueDiscovered = [...new Map(allDiscovered.map((t) => [t.id, t])).values()];
+  const filtered = languageFilter === "all"
+    ? uniqueDiscovered
+    : uniqueDiscovered.filter((track) => String(track.language || "").toLowerCase() === languageFilter);
+  const displayTracks = filtered.slice(0, 16);
+
+  return (
+    <section className="shelf-section discovery-section" aria-label="New Music Today">
+      <div className="shelf-heading">
+        <div>
+          <h2>New Music Today</h2>
+          <p>
+            Daily multi-provider releases · Last synced {formatSyncTimestamp(discoveryState?.lastSyncAt)}
+          </p>
+        </div>
+        <div className="charts-actions">
+          <button type="button" className="text-link" onClick={onRefresh} disabled={isSyncing}>
+            {isSyncing ? "Syncing..." : "↻ Refresh"}
+          </button>
+        </div>
+      </div>
+      <div className="era-filter-row" role="group" aria-label="Filter New Music Today by language">
+        {[{ id: "all", label: "All" }, ...DISCOVERY_LANGUAGES].map((lang) => (
+          <button
+            type="button"
+            key={lang.id}
+            className={`era-chip ${languageFilter === lang.id ? "active" : ""}`}
+            aria-pressed={languageFilter === lang.id}
+            onClick={() => onChangeLanguage(lang.id)}
+          >
+            {lang.label}
+          </button>
+        ))}
+      </div>
+      {isSyncing && displayTracks.length === 0 ? (
+        <div className="shelf-status" role="status">Discovering today&apos;s new releases...</div>
+      ) : displayTracks.length === 0 ? (
+        <div className="shelf-status">No releases matched this language yet. Try Refresh or All languages.</div>
+      ) : (
+        <div className="track-carousel" aria-label="New Music Today tracks">
+          {displayTracks.map((song) => {
+            const tier = classifyTrackPlayability(song);
+            const playable = isPlayableTrack(song);
+            return (
+              <article className="track-tile discovery-tile" key={song.id}>
+                <button
+                  type="button"
+                  className="track-tile-art"
+                  disabled={!playable}
+                  onClick={() => playable && onPlay(song, displayTracks.filter(isPlayableTrack))}
+                  aria-label={playable ? `Play ${song.title}` : `${song.title} unavailable`}
+                >
+                  <CoverImage src={song.image} alt="" loading="lazy" />
+                  {playable && <span className="track-tile-play" aria-hidden="true">▶</span>}
+                </button>
+                <button
+                  type="button"
+                  className="track-tile-title"
+                  disabled={!playable}
+                  onClick={() => playable && onPlay(song, displayTracks.filter(isPlayableTrack))}
+                >
+                  {song.title}
+                </button>
+                <button
+                  type="button"
+                  className="track-tile-artist"
+                  onClick={() => onOpenMusician?.({ id: song.artistId, name: song.artist, source: song.source })}
+                >
+                  {song.artist}
+                </button>
+                <div className="discovery-meta-line">
+                  <span className={`playability-badge tier-${tier}`}>{PLAYABILITY_LABELS[tier]}</span>
+                  {song.releaseDate && (
+                    <span className="discovery-date">{String(song.releaseDate).slice(0, 10)}</span>
+                  )}
+                </div>
+                <div className="track-tile-footer">
+                  <span className="song-source-badge source-license-pill">
+                    {song.language && song.language !== "global" ? `${song.language} · ` : ""}
+                    {formatSourceBadge(song)}
+                  </span>
+                  {playable && (
+                    <button
+                      type="button"
+                      className="queue-add-mini-btn"
+                      onClick={() => onAddToQueue(song)}
+                      aria-label={`Add ${song.title} to queue`}
+                      title="Add to Queue"
+                    >
+                      + Queue
+                    </button>
+                  )}
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+};
+
+const MovieSoundtracksSection = ({
+  title,
+  subtitle,
+  soundtracks = [],
+  loading = false,
+  onPlayAll,
+  onAddToQueue,
+  onInspect,
+  onViewAll,
+}) => (
+  <section className="shelf-section movie-soundtracks-section" aria-label={title}>
+    <div className="shelf-heading">
+      <div>
+        <h2>{title}</h2>
+        {subtitle && <p>{subtitle}</p>}
+      </div>
+      {onViewAll && (
+        <div className="charts-actions">
+          <button type="button" className="text-link" onClick={onViewAll}>Explore Movie Music</button>
+        </div>
+      )}
+    </div>
+    {loading && soundtracks.length === 0 ? (
+      <div className="shelf-status" role="status">Loading movie soundtracks...</div>
+    ) : soundtracks.length === 0 ? (
+      <div className="shelf-status">No soundtracks cached for this selection yet.</div>
+    ) : (
+      <div className="movie-soundtrack-grid">
+        {soundtracks.slice(0, 12).map((soundtrack) => (
+          <article className="movie-soundtrack-card" key={soundtrack.id}>
+            <button type="button" className="movie-soundtrack-art" onClick={() => onInspect(soundtrack)}>
+              <CoverImage src={soundtrack.artwork} alt={soundtrack.movieTitle} loading="lazy" />
+            </button>
+            <div className="movie-soundtrack-copy">
+              <div className="movie-soundtrack-badges">
+                <span>{soundtrack.language || "Global"}</span>
+                {soundtrack.releaseYear && <span>{soundtrack.releaseYear}</span>}
+                <span>{soundtrack.playableCount} tracks</span>
+              </div>
+              <button type="button" className="movie-soundtrack-title" onClick={() => onInspect(soundtrack)}>
+                {soundtrack.movieTitle}
+              </button>
+              <small className="movie-soundtrack-credits">
+                {[soundtrack.composer, ...(soundtrack.singers || []).slice(0, 2)].filter(Boolean).join(" · ") || soundtrack.source}
+              </small>
+              <div className="movie-soundtrack-actions">
+                <button
+                  type="button"
+                  className="smart-mix-play-btn"
+                  disabled={!soundtrack.playableCount}
+                  onClick={() => onPlayAll(soundtrack)}
+                >
+                  ▶ Play All
+                </button>
+                <button
+                  type="button"
+                  className="queue-add-mini-btn"
+                  disabled={!soundtrack.playableCount}
+                  onClick={() => onAddToQueue(soundtrack)}
+                >
+                  + Queue
+                </button>
+              </div>
+            </div>
+          </article>
+        ))}
+      </div>
+    )}
+  </section>
+);
+
+const MovieSoundtrackModal = ({ soundtrack, onClose, onPlayTrack, onAddToQueue }) => {
+  React.useEffect(() => {
+    const handleKey = (e) => { if (e.key === "Escape") onClose(); };
+    document.addEventListener("keydown", handleKey);
+    return () => document.removeEventListener("keydown", handleKey);
+  }, [onClose]);
+
+  const tracks = soundtrack?.tracks || [];
+  return (
+    <div className="detail-overlay" role="presentation" onClick={onClose}>
+      <section className="detail-dialog album-detail" role="dialog" aria-modal="true" aria-label={soundtrack.movieTitle} onClick={(e) => e.stopPropagation()}>
+        <button type="button" className="detail-close" onClick={onClose} aria-label="Close soundtrack">×</button>
+        <div className="detail-hero album-hero">
+          <CoverImage src={soundtrack.artwork} alt="" className="detail-cover" />
+          <div className="detail-hero-copy">
+            <p className="eyebrow">MOVIE SOUNDTRACK · {(soundtrack.language || "GLOBAL").toUpperCase()}</p>
+            <h2>{soundtrack.movieTitle}</h2>
+            <p>{[soundtrack.releaseYear, soundtrack.composer, soundtrack.source].filter(Boolean).join(" · ")}</p>
+            <span className="detail-quality">{tracks.length} playable tracks</span>
+          </div>
+        </div>
+        <div className="detail-actions">
+          <button type="button" className="primary-action" disabled={!tracks.length} onClick={() => { onPlayTrack(tracks[0], tracks); onClose(); }}>▶ Play All</button>
+          <button type="button" className="secondary-action" disabled={!tracks.length} onClick={() => onAddToQueue(tracks)}>+ Add to Queue</button>
+        </div>
+        <div className="detail-tracklist">
+          {tracks.map((track, idx) => (
+            <button type="button" className="detail-track-row" key={track.id} onClick={() => { onPlayTrack(track, tracks); onClose(); }}>
+              <span>{idx + 1}</span>
+              <span className="detail-track-title">
+                <strong>{track.title}</strong>
+                <small>{track.artist} · {PLAYABILITY_LABELS[classifyTrackPlayability(track)]}</small>
+              </span>
+              <span>{track.duration ? `${Math.floor(track.duration / 60)}:${String(track.duration % 60).padStart(2, "0")}` : "Stream"}</span>
+            </button>
+          ))}
+        </div>
+      </section>
+    </div>
+  );
+};
+
+const SavedPlaylistsView = ({ playlists = [], onPlayPlaylist, onDeletePlaylist }) => (
+  <div className="main-area-content">
+    <div className="search-results-section">
+      <h2 className="section-title">Saved Playlists</h2>
+      {playlists.length === 0 ? (
+        <div className="empty-message">No saved playlists yet. Ask the AI Assistant to create and save one!</div>
+      ) : (
+        <div className="movie-soundtrack-grid">
+          {playlists.map((pl) => (
+            <article className="movie-soundtrack-card" key={pl.id}>
+              <button type="button" className="movie-soundtrack-art" onClick={() => onPlayPlaylist(pl)}>
+                <CoverImage src={pl.artwork} alt={pl.title} loading="lazy" />
+              </button>
+              <div className="movie-soundtrack-copy">
+                <div className="movie-soundtrack-badges">
+                  <span>{pl.tracks?.length || 0} tracks</span>
+                </div>
+                <strong className="movie-soundtrack-title">{pl.title}</strong>
+                <small className="movie-soundtrack-credits">{pl.description}</small>
+                <div className="movie-soundtrack-actions">
+                  <button type="button" className="smart-mix-play-btn" onClick={() => onPlayPlaylist(pl)}>▶ Play</button>
+                  <button type="button" className="settings-danger-btn" onClick={() => onDeletePlaylist(pl.id)}>Delete</button>
+                </div>
+              </div>
+            </article>
+          ))}
+        </div>
+      )}
+    </div>
+  </div>
+);
 
 export default App;

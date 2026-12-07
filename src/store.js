@@ -4,9 +4,17 @@ import { buildTasteProfile, normalizeTastePreferences } from "./taste.js";
 import {
   clearUnpinnedCache,
   getOfflineStorageLimit,
+  getWifiOnlyAutoCache,
   pinTrackOffline,
   setOfflineStorageLimit as persistOfflineStorageLimit,
+  setWifiOnlyAutoCache as persistWifiOnlyAutoCache,
 } from "./utils/offlineCache.js";
+import {
+  getCachedDiscoveryState,
+  getDiscoveryPreferences,
+  setDiscoveryPreferences as persistDiscoveryPreferences,
+  syncDailyReleases,
+} from "./utils/discoveryEngine.js";
 import {
   ACCENT_THEME_PRESETS,
   CROSSFADE_OPTIONS,
@@ -23,6 +31,7 @@ import {
   getCatalogPoolTracks,
   initCatalogPool,
   queryCatalogPool,
+  recordTrackTelemetryPlay,
   subscribeCatalogPool,
   upsertCatalogTracks,
 } from "./utils/catalogPool.js";
@@ -125,6 +134,12 @@ export const musicStore = createStore((setState, getState) => {
   const savedAutoCache = readStoredValue("nishu_auto_cache_liked", true);
   const autoCacheLiked = typeof savedAutoCache === "boolean" ? savedAutoCache : true;
   const offlineStorageLimit = getOfflineStorageLimit();
+  const wifiOnlyAutoCache = getWifiOnlyAutoCache();
+  const savedAutoSkip = readStoredValue("nishu_auto_skip_on_failure", false);
+  const autoSkipOnFailure = Boolean(savedAutoSkip);
+  const savedPlaylists = readStoredArray("nishu_playlists");
+  const discoveryPreferences = getDiscoveryPreferences();
+  const discoveryState = getCachedDiscoveryState();
   const savedCrossfade = Number(readStoredValue("nishu_crossfade_seconds", 0));
   const crossfadeSeconds = CROSSFADE_OPTIONS.includes(savedCrossfade) ? savedCrossfade : 0;
 
@@ -132,6 +147,7 @@ export const musicStore = createStore((setState, getState) => {
     currentSong: null,
     activeAudioQuality: null,
     queue: [],
+    playbackSessionToken: 0,
     isPlaying: false,
     volume: 1,
     playbackRate: 1,
@@ -142,8 +158,13 @@ export const musicStore = createStore((setState, getState) => {
     accentPreset,
     miniPlayerLayout,
     autoCacheLiked,
+    wifiOnlyAutoCache,
+    autoSkipOnFailure,
     offlineStorageLimit,
     crossfadeSeconds,
+    discoveryPreferences,
+    discoveryState,
+    isDiscoverySyncing: false,
     favoriteSongs: Array.isArray(favoriteSongs) ? favoriteSongs : [],
     history: Array.isArray(history) ? history : [],
     skippedTracks,
@@ -192,7 +213,7 @@ export const musicStore = createStore((setState, getState) => {
     remixOverlap: crossfadeSeconds > 0 ? crossfadeSeconds : 8,
     crossfadeStyle: "equal-power",
     searchPage: 0,
-    playlists: [],
+    playlists: savedPlaylists,
 
     // Action: Play a song (applies pinned Meld stream and builds Meld-scored Up Next queue)
     playSong: (song, queue = null, initialProgress = 0, options = {}) => {
@@ -226,6 +247,7 @@ export const musicStore = createStore((setState, getState) => {
           currentSong: resolvedSong,
           activeAudioQuality: resolvedSong.audioQuality || null,
           queue: nextQueue,
+          playbackSessionToken: (state.playbackSessionToken || 0) + 1,
           isPlaying: true,
           progress: Math.max(0, Math.min(1, Number(initialProgress) || 0)),
           history: newHistory,
@@ -234,6 +256,59 @@ export const musicStore = createStore((setState, getState) => {
           tasteProfile,
         };
       });
+    },
+
+    addToQueue: (items) => {
+      const incoming = (Array.isArray(items) ? items : [items]).filter((item) => item?.id && item?.url);
+      if (!incoming.length) return;
+      setState((state) => {
+        const existingIds = new Set(state.queue.map((track) => track.id));
+        const toAdd = incoming.filter((track) => !existingIds.has(track.id));
+        if (!toAdd.length) return state;
+        return { queue: [...state.queue, ...toAdd] };
+      });
+    },
+
+    clearQueue: () => setState((state) => ({
+      queue: state.currentSong ? [state.currentSong] : [],
+    })),
+
+    savePlaylist: ({ title, description = "", tracks = [], artwork = "" } = {}) => {
+      const validTracks = dedupeTracks(tracks.filter((track) => track?.id && track?.url));
+      if (!validTracks.length) return null;
+      const playlist = {
+        id: `pl-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        title: String(title || "AI Curated Mix").trim(),
+        description: String(description || `${validTracks.length} tracks`).trim(),
+        artwork: artwork || validTracks.find((t) => t.image && !String(t.image).startsWith("data:image/svg+xml"))?.image || validTracks[0]?.image || "",
+        tracks: validTracks,
+        createdAt: Date.now(),
+      };
+      setState((state) => {
+        const nextPlaylists = [playlist, ...state.playlists].slice(0, 30);
+        try {
+          localStorage.setItem("nishu_playlists", JSON.stringify(nextPlaylists));
+        } catch {
+          // Ignore storage quota errors
+        }
+        return { playlists: nextPlaylists };
+      });
+      return playlist;
+    },
+
+    deletePlaylist: (playlistId) => setState((state) => {
+      const nextPlaylists = state.playlists.filter((item) => item.id !== playlistId);
+      try {
+        localStorage.setItem("nishu_playlists", JSON.stringify(nextPlaylists));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return { playlists: nextPlaylists };
+    }),
+
+    recordTelemetryPlay: (song, sessionToken) => {
+      if (!song?.id || !song?.url || song.local) return null;
+      return recordTrackTelemetryPlay(song, { sessionToken });
     },
 
     switchTrackVersion: async (originalSong, alternative) => {
@@ -312,6 +387,50 @@ export const musicStore = createStore((setState, getState) => {
       localStorage.setItem("nishu_auto_cache_liked", JSON.stringify(nextValue));
       setState({ autoCacheLiked: nextValue });
     },
+
+    setWifiOnlyAutoCache: (enabled) => {
+      const persisted = persistWifiOnlyAutoCache(Boolean(enabled));
+      setState({ wifiOnlyAutoCache: persisted });
+    },
+
+    setAutoSkipOnFailure: (enabled) => {
+      const nextValue = Boolean(enabled);
+      localStorage.setItem("nishu_auto_skip_on_failure", JSON.stringify(nextValue));
+      setState({ autoSkipOnFailure: nextValue });
+    },
+
+    syncDailyDiscovery: async ({ languages, force = false } = {}) => {
+      setState({ isDiscoverySyncing: true });
+      try {
+        const prefs = getState().discoveryPreferences;
+        const nextState = await syncDailyReleases({
+          languages: languages || prefs.languages,
+          force,
+        });
+        setState({
+          discoveryState: nextState,
+          isDiscoverySyncing: false,
+        });
+        return nextState;
+      } catch (error) {
+        console.warn("Daily discovery sync failed:", error);
+        setState({ isDiscoverySyncing: false });
+        return getState().discoveryState;
+      }
+    },
+
+    updateDiscoveryPreferences: (nextPrefs) => {
+      const updated = persistDiscoveryPreferences(nextPrefs);
+      setState({ discoveryPreferences: updated });
+      return updated;
+    },
+
+    dismissReleaseNotification: (notificationId) => setState((state) => ({
+      discoveryState: {
+        ...state.discoveryState,
+        notifications: (state.discoveryState?.notifications || []).filter((n) => n.id !== notificationId),
+      },
+    })),
 
     setOfflineStorageLimit: async (limit) => {
       const numeric = Number(limit);
@@ -1033,6 +1152,11 @@ export const useMusicStoreWithActions = () => {
   const state = useMusicStore();
   const actions = useMusicStore((s) => ({
     playSong: s.playSong,
+    addToQueue: s.addToQueue,
+    clearQueue: s.clearQueue,
+    savePlaylist: s.savePlaylist,
+    deletePlaylist: s.deletePlaylist,
+    recordTelemetryPlay: s.recordTelemetryPlay,
     playLocalFiles: s.playLocalFiles,
     removeFromQueue: s.removeFromQueue,
     reorderQueue: s.reorderQueue,
@@ -1075,6 +1199,11 @@ export const useMusicStoreWithActions = () => {
     setAccentPreset: s.setAccentPreset,
     setMiniPlayerLayout: s.setMiniPlayerLayout,
     setAutoCacheLiked: s.setAutoCacheLiked,
+    setWifiOnlyAutoCache: s.setWifiOnlyAutoCache,
+    setAutoSkipOnFailure: s.setAutoSkipOnFailure,
+    syncDailyDiscovery: s.syncDailyDiscovery,
+    updateDiscoveryPreferences: s.updateDiscoveryPreferences,
+    dismissReleaseNotification: s.dismissReleaseNotification,
     setOfflineStorageLimit: s.setOfflineStorageLimit,
     setCrossfadeSeconds: s.setCrossfadeSeconds,
     clearUnpinnedOfflineCache: s.clearUnpinnedOfflineCache,
