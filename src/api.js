@@ -2293,18 +2293,30 @@ const getTasteQueryTracks = async (queries, profile, limit) => {
   const language = String(profile.dominantLanguage || profile.preferences?.languages?.[0] || "").toLowerCase();
   const jamendoLanguage = language === "english" || language === "en" ? "en" : "";
   const normalizedQueries = [...new Set(queries.map((query) => query.trim()).filter(Boolean))].slice(0, 3);
-  const requests = normalizedQueries.flatMap((query) => {
-    const matchingTags = styleTags.filter((tag) => query.toLowerCase().includes(tag));
-    return [
-      getAudiusTracks({ endpoint: "/v1/tracks/search", query, limit: Math.max(limit, 50) }),
-      getJamendoTracks({ search: query, language: jamendoLanguage, limit: Math.max(limit, 100) }),
-      ...(matchingTags.length
-        ? [getJamendoTracks({ fuzzytags: matchingTags, language: jamendoLanguage, limit: Math.max(limit, 100) })]
-        : []),
-    ];
-  });
+  const requests = [
+    getItunesChartFeed({ country: language === "english" ? "us" : "in", limit: 25 }),
+    ...normalizedQueries.flatMap((query) => {
+      const matchingTags = styleTags.filter((tag) => query.toLowerCase().includes(tag));
+      return [
+        getItunesDiscoveryTracks({
+          term: `${query} 2025 2026`,
+          media: "music",
+          limit: 15,
+          country: language === "english" ? "US" : "IN",
+          language: language || "global",
+        }),
+        getAudiusTracks({ endpoint: "/v1/tracks/search", query, sortMethod: "recent", limit: Math.max(limit, 50) }),
+        getJamendoTracks({ search: query, language: jamendoLanguage, limit: Math.max(limit, 100) }),
+        ...(matchingTags.length
+          ? [getJamendoTracks({ fuzzytags: matchingTags, language: jamendoLanguage, limit: Math.max(limit, 100) })]
+          : []),
+      ];
+    }),
+  ];
   const collections = await Promise.all(requests);
-  const allTracks = collections.flat();
+  const allTracks = collections.flat().sort(
+    (left, right) => (Date.parse(right?.releaseDate || "") || 0) - (Date.parse(left?.releaseDate || "") || 0),
+  );
   upsertCatalogTracks(allTracks, { languageHint: language });
   return filterFreshRecommendations(allTracks, profile, limit);
 };

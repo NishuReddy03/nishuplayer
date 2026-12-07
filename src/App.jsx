@@ -22,6 +22,7 @@ import {
   getArtistsByLanguage,
   getBestOfYear,
   getFeedDateKey,
+  getLatestReleases,
   getLiveRadioStations,
   getMovieSoundtracksByLanguage,
   searchSongs,
@@ -469,15 +470,20 @@ const App = () => {
     setRemixError("");
     setIsStartingRemix(true);
     try {
-      const queryLanguage = selectedLanguage === "all" ? "global" : selectedLanguage;
-      let tracks = [];
-      try {
-        const searchResult = await searchSongs(`${queryLanguage} high energy remix dance`, 0);
+      const [latestSongs, chartSongs] = await Promise.all([
+        getLatestReleases({ filter: filterLabels[selectedLanguage] || selectedLanguage || "All", limit: 60 }).catch(() => []),
+        getTopCharts(selectedLanguage, { limit: 60 }).catch(() => []),
+      ]);
+      let tracks = [...new Map(
+        [...(latestSongs || []), ...(chartSongs || [])]
+          .filter((song) => song?.url && song.playability !== "external" && song.playability !== "unavailable")
+          .map((song) => [song.id, song]),
+      ).values()];
+      if (!tracks.length) {
+        const queryLanguage = selectedLanguage === "all" ? "global" : selectedLanguage;
+        const searchResult = await searchSongs(`${queryLanguage} latest songs`, 0).catch(() => []);
         tracks = Array.isArray(searchResult) ? searchResult : (searchResult?.tracks || []);
-      } catch (error) {
-        console.warn("Remix search failed; falling back to charts:", error);
       }
-      if (!tracks.length) tracks = await getTopCharts(selectedLanguage);
       if (!tracks.length) {
         setRemixError("No remix tracks are available for this language yet.");
         return;
@@ -821,12 +827,18 @@ const App = () => {
   const smartMixes = React.useMemo(
     () => generateSmartMixes({
       catalogTracks: catalogPoolTracks,
+      latestTracks: [
+        ...latestReleases,
+        ...(discoveryState?.newReleasesToday || []),
+        ...(discoveryState?.recentlyReleased || []),
+        ...trendingSongs,
+      ],
       favoriteSongs,
       history,
       offlineTrackIds,
       shuffleSeed: smartMixSeed,
     }),
-    [catalogPoolTracks, favoriteSongs, history, offlineTrackIds, smartMixSeed],
+    [catalogPoolTracks, latestReleases, discoveryState, trendingSongs, favoriteSongs, history, offlineTrackIds, smartMixSeed],
   );
 
   const handleAssistantAction = React.useCallback((action) => {

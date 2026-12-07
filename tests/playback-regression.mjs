@@ -289,7 +289,7 @@ async function run() {
                 artistName: "Playback Artist",
                 collectionName: `${langTag.toUpperCase()} Album`,
                 releaseDate: "2026-01-15T00:00:00Z",
-                trackTimeMillis: 30000,
+                trackTimeMillis: 3000,
                 primaryGenreName: langTag,
                 artworkUrl100: "https://cdn.test.local/art/1.png",
                 previewUrl: `https://cdn.test.local/preview-${langTag}.wav`,

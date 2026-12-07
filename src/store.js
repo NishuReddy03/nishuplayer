@@ -1125,8 +1125,12 @@ export const musicStore = createStore((setState, getState) => {
       try {
         let songs = suppliedTracks;
         if (!songs.length) {
-          const { getTrending } = await import("./api");
-          songs = await getTrending(language);
+          const { getLatestReleases, getTrending } = await import("./api");
+          const [latest, trending] = await Promise.all([
+            getLatestReleases({ filter: language === "all" ? "All" : language, limit: 60 }).catch(() => []),
+            getTrending(language, { limit: 60 }).catch(() => []),
+          ]);
+          songs = dedupeTracks([...(latest || []), ...(trending || [])]);
         }
         if (requestId !== languageRemixRequestId) return;
         setState({ languageStation: { language, songs: songs || [], startedAt: Date.now() } });

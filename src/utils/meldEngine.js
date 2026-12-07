@@ -535,6 +535,7 @@ const mergeMixTrackMetadata = (existingTrack, incomingTrack) => {
  */
 export const generateSmartMixes = ({
   catalogTracks = [],
+  latestTracks = [],
   favoriteSongs = [],
   history = [],
   offlineTrackIds = new Set(),
@@ -544,12 +545,17 @@ export const generateSmartMixes = ({
   const offlineSet = offlineTrackIds instanceof Set
     ? offlineTrackIds
     : new Set(Array.isArray(offlineTrackIds) ? offlineTrackIds : []);
+  const latestIds = new Set(
+    (Array.isArray(latestTracks) ? latestTracks : []).map((track) => track?.id).filter(Boolean),
+  );
+  const recentCutoffMs = Date.parse("2025-01-01T00:00:00Z");
 
   const entriesByKey = new Map();
   const keyById = new Map();
 
-  const ingestTrack = (raw, { isFavorite = false, historyIdx = -1 } = {}) => {
+  const ingestTrack = (raw, { isFavorite = false, historyIdx = -1, isLatestFeed = false } = {}) => {
     if (!raw?.id || !raw?.url) return;
+    if (raw.playability === "external" || raw.playability === "unavailable") return;
     const dedupeKey = getTrackDedupeKey(raw) || `id:${raw.id}`;
     const resolvedKey = keyById.get(raw.id) || (entriesByKey.has(dedupeKey) ? dedupeKey : dedupeKey);
 
@@ -557,6 +563,7 @@ export const generateSmartMixes = ({
     const rawLastPlayedAt = toPositiveTimestamp(raw.lastPlayedAt);
     const rawHistoryPlayedAt = toPositiveTimestamp(raw.playedAt);
     const rawAddedAt = toPositiveTimestamp(raw.addedAt) ?? toPositiveTimestamp(raw.updatedAt);
+    const rawReleaseMs = Date.parse(raw.releaseDate || "") || 0;
 
     const existing = entriesByKey.get(resolvedKey);
     if (existing) {
@@ -564,6 +571,8 @@ export const generateSmartMixes = ({
       existing.playCount = Math.max(existing.playCount, rawPlayCount);
       existing.lastPlayedAt = Math.max(existing.lastPlayedAt || 0, rawLastPlayedAt || 0) || null;
       existing.historyPlayedAt = Math.max(existing.historyPlayedAt || 0, rawHistoryPlayedAt || 0) || null;
+      existing.releaseDateMs = Math.max(existing.releaseDateMs || 0, rawReleaseMs);
+      existing.isLatest = existing.isLatest || isLatestFeed || latestIds.has(raw.id);
       if (rawAddedAt !== null) {
         existing.addedAt = existing.addedAt !== null ? Math.min(existing.addedAt, rawAddedAt) : rawAddedAt;
       }
@@ -585,6 +594,8 @@ export const generateSmartMixes = ({
       playCount: rawPlayCount,
       lastPlayedAt: rawLastPlayedAt,
       historyPlayedAt: rawHistoryPlayedAt,
+      releaseDateMs: rawReleaseMs,
+      isLatest: Boolean(isLatestFeed || latestIds.has(raw.id)),
       addedAt: rawAddedAt ?? now,
       isFavorite,
       inHistory: historyIdx >= 0,
@@ -596,6 +607,9 @@ export const generateSmartMixes = ({
     keyById.set(raw.id, resolvedKey);
   };
 
+  if (Array.isArray(latestTracks)) {
+    for (const track of latestTracks) ingestTrack(track, { isLatestFeed: true });
+  }
   if (Array.isArray(catalogTracks)) {
     for (const track of catalogTracks) ingestTrack(track);
   }
@@ -668,19 +682,63 @@ export const generateSmartMixes = ({
     .slice(0, SMART_MIX_LIMIT)
     .map((entry) => entry.track);
 
-  // 3. Unheard Gems: 0-play tracks excluding recent history, preferring cached & artwork, deterministically shuffled
+  // 0. Latest Hot Mix: newest 2025/2026 releases & chart drops ready for instant playback
+  const latestMixCandidates = allEntries
+    .filter((entry) => entry.isLatest || entry.releaseDateMs >= recentCutoffMs)
+    .map((entry) => ({
+      entry,
+      isRecent: entry.releaseDateMs >= recentCutoffMs ? 1 : 0,
+      latestBonus: entry.isLatest ? 1 : 0,
+      hasArt: isValidSmartMixArtwork(entry.track.image) ? 1 : 0,
+      seedRank: hashSeededValue(entry.track.id, shuffleSeed),
+    }))
+    .sort((left, right) => (
+      (right.isRecent - left.isRecent)
+      || (right.latestBonus - left.latestBonus)
+      || ((right.entry.releaseDateMs || 0) - (left.entry.releaseDateMs || 0))
+      || (right.hasArt - left.hasArt)
+      || (left.seedRank - right.seedRank)
+    ));
+  const topLatestWindow = latestMixCandidates.slice(0, SMART_MIX_LIMIT * 2)
+    .sort((left, right) => (
+      shuffleSeed
+        ? (right.isRecent - left.isRecent) || (left.seedRank - right.seedRank)
+        : 0
+    ))
+    .slice(0, SMART_MIX_LIMIT)
+    .map((item) => item.entry.track);
+
+  // 3. Unheard Gems: 0-play tracks excluding recent history, preferring latest releases, cached & artwork
   const unheardTracks = allEntries
     .filter((entry) => entry.playCount === 0 && !entry.inHistory)
     .map((entry) => ({
       entry,
-      priority: (entry.isOffline ? 2 : 0) + (isValidSmartMixArtwork(entry.track.image) ? 1 : 0),
+      priority: (entry.isLatest ? 3 : 0)
+        + (entry.releaseDateMs >= recentCutoffMs ? 3 : 0)
+        + (entry.isOffline ? 2 : 0)
+        + (isValidSmartMixArtwork(entry.track.image) ? 1 : 0),
       seedRank: hashSeededValue(entry.track.id, shuffleSeed),
     }))
-    .sort((left, right) => (right.priority - left.priority) || (left.seedRank - right.seedRank))
+    .sort((left, right) => (
+      (right.priority - left.priority)
+      || ((right.entry.releaseDateMs || 0) - (left.entry.releaseDateMs || 0))
+      || (left.seedRank - right.seedRank)
+    ))
     .slice(0, SMART_MIX_LIMIT)
     .map((item) => item.entry.track);
 
   return [
+    {
+      id: "latest-mix",
+      title: "Latest Hot Mix",
+      subtitle: "Fresh 2025–2026 chart drops",
+      description: "Non-stop mix built from current releases and India / Global Top Charts.",
+      badge: "Latest Hits",
+      tracks: topLatestWindow,
+      count: topLatestWindow.length,
+      artwork: pickSmartMixArtwork(topLatestWindow),
+      emptyMessage: "Syncing latest chart releases...",
+    },
     {
       id: "on-repeat",
       title: "On Repeat",

@@ -82,15 +82,19 @@ async function run() {
     });
 
     await page.goto(BASE_URL, { waitUntil: "domcontentloaded" });
-    await page.waitForSelector(".quick-pick-title, .track-tile-title", { timeout: 12000 }).catch(() => {});
-    await page.waitForTimeout(1500);
+    await page.waitForSelector(".quick-pick-title", { timeout: 15000 }).catch(() => {});
+    await page.waitForTimeout(1000);
 
     const homeTopPicks = await page.evaluate(() => {
       const quickPickTitles = Array.from(document.querySelectorAll(".quick-pick-title")).map((e) => e.textContent?.trim()).filter(Boolean);
       const latestSection = Array.from(document.querySelectorAll(".shelf-section")).find((s) => s.querySelector("h2")?.textContent?.includes("Latest Releases"));
-      const latestTitles = Array.from((latestSection || document).querySelectorAll(".track-tile-title")).slice(0, 12).map((e) => e.textContent?.trim()).filter(Boolean);
-      const discoveryTitles = Array.from(document.querySelectorAll('[aria-label="New Music Today tracks"] .track-tile-title')).slice(0, 12).map((e) => e.textContent?.trim()).filter(Boolean);
-      return { quickPickTitles: quickPickTitles.slice(0, 6), latestTitles, discoveryTitles };
+      const latestTitles = Array.from((latestSection || document).querySelectorAll(".track-tile-title")).slice(0, 10).map((e) => e.textContent?.trim()).filter(Boolean);
+      const discoveryTitles = Array.from(document.querySelectorAll('[aria-label="New Music Today tracks"] .track-tile-title')).slice(0, 10).map((e) => e.textContent?.trim()).filter(Boolean);
+      const smartMixSummary = Array.from(document.querySelectorAll(".smart-mix-card")).map((card) => ({
+        title: card.querySelector("h3")?.textContent?.trim() || "",
+        count: card.querySelector(".smart-mix-count")?.textContent?.trim() || "",
+      }));
+      return { quickPickTitles: quickPickTitles.slice(0, 6), latestTitles, discoveryTitles, smartMixSummary };
     });
     providerSummary.homeTopPicks = homeTopPicks;
 
