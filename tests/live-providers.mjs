@@ -84,6 +84,12 @@ async function run() {
     await page.goto(BASE_URL, { waitUntil: "domcontentloaded" });
     await page.waitForTimeout(3500);
 
+    // Check Live Radio stations section too
+    await page.click('button:has-text("Live Radio")').catch(() => {});
+    await page.waitForTimeout(2500);
+    const radioCardCount = await page.locator(".radio-card, .station-card, .live-radio-btn").count();
+    providerSummary.radio.stationCount = radioCardCount;
+
     // Test 6 languages against REAL provider APIs via search input
     const languages = ["telugu", "tamil", "hindi", "kannada", "malayalam", "english"];
     for (const lang of languages) {

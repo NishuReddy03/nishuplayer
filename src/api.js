@@ -103,7 +103,25 @@ const inferProviderFromUrl = (url = "") => {
   return "";
 };
 
-const fetchJson = async (url, timeout = 10000, options = {}) => {
+const MAX_AUDIUS_CONCURRENCY = 3;
+let activeAudiusRequests = 0;
+const audiusWaitQueue = [];
+
+const withAudiusSlot = async (fn) => {
+  if (activeAudiusRequests >= MAX_AUDIUS_CONCURRENCY) {
+    await new Promise((resolve) => audiusWaitQueue.push(resolve));
+  }
+  activeAudiusRequests += 1;
+  try {
+    return await fn();
+  } finally {
+    activeAudiusRequests -= 1;
+    const next = audiusWaitQueue.shift();
+    if (next) next();
+  }
+};
+
+const fetchJson = async (url, timeout = 10000, options = {}, retryAttempt = 0) => {
   const provider = inferProviderFromUrl(url);
   if (provider === "jamendo" && isJamendoCircuitOpen()) {
     return null;
@@ -114,6 +132,11 @@ const fetchJson = async (url, timeout = 10000, options = {}) => {
       signal: AbortSignal.timeout(timeout),
       cache: "no-store",
     });
+    if (response.status === 429 && provider === "audius" && retryAttempt < 1) {
+      const waitMs = 600 + Math.floor(Math.random() * 400);
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+      return fetchJson(url, timeout, options, retryAttempt + 1);
+    }
     if (!response.ok) {
       if (provider) {
         updateProviderHealth(provider, "error", {
@@ -315,7 +338,7 @@ const getAudiusTracks = async ({
   if (effectiveQuery) params.set("query", effectiveQuery);
   if (sortMethod) params.set("sort_method", sortMethod);
   if (time && effectiveEndpoint === "/v1/tracks/trending") params.set("time", time);
-  const data = await fetchJson(`${host}${effectiveEndpoint}?${params}`);
+  const data = await withAudiusSlot(() => fetchJson(`${host}${effectiveEndpoint}?${params}`));
   return (data?.data || [])
     .map((track) => mapAudiusTrack(track, host))
     .filter((song) => song.url);
@@ -950,7 +973,7 @@ const getArchiveTracks = async ({
   const params = new URLSearchParams();
   params.set("q", sanitizedQuery);
   ["identifier", "title", "creator", "publicdate", "date", "downloads"].forEach((field) => params.append("fl[]", field));
-  params.set("rows", "100");
+  params.set("rows", "25");
   params.set("page", String(page + 1));
   params.set("output", "json");
   if (sortBy === "downloads" || (!newest && !sortBy)) {
@@ -959,9 +982,9 @@ const getArchiveTracks = async ({
     params.append("sort[]", "publicdate desc");
   }
 
-  const data = await withArchiveSlot(() => fetchJson(`${ARCHIVE_BASE}/advancedsearch.php?${params}`, 8000));
+  const data = await withArchiveSlot(() => fetchJson(`${ARCHIVE_BASE}/advancedsearch.php?${params}`, 11000));
   const items = data?.response?.docs || [];
-  const resolveCap = Math.min(items.length, Math.max(10, Math.min(limit * 2, 18)));
+  const resolveCap = Math.min(items.length, Math.max(8, Math.min(limit, 12)));
   const itemsWithMetadata = await mapWithConcurrency(
     items.slice(0, resolveCap),
     MAX_ARCHIVE_CONCURRENCY,
@@ -969,7 +992,7 @@ const getArchiveTracks = async ({
       if (!item?.identifier) return null;
       let metadata = archiveMetadataCache.get(item.identifier);
       if (!metadata) {
-        metadata = await withArchiveSlot(() => fetchJson(`${ARCHIVE_BASE}/metadata/${encodeURIComponent(item.identifier)}`, 4500));
+        metadata = await withArchiveSlot(() => fetchJson(`${ARCHIVE_BASE}/metadata/${encodeURIComponent(item.identifier)}`, 7500));
         if (metadata) archiveMetadataCache.set(item.identifier, metadata);
       }
       if (!metadata) return null;
