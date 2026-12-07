@@ -2837,8 +2837,9 @@ h3 {
   .topbar-area {
     position: sticky;
     top: 0;
-    height: 106px;
-    padding: 10px 18px 9px;
+    height: auto;
+    min-height: 98px;
+    padding: 10px 16px 9px;
   }
 
   .topbar {
@@ -2846,14 +2847,16 @@ h3 {
   }
 
   .topbar-main {
-    gap: 10px;
+    flex-wrap: wrap;
+    gap: 8px;
   }
 
   .search-container {
     width: auto;
     max-width: none;
     height: 42px;
-    flex: 1;
+    flex: 1 1 180px;
+    min-width: 0;
   }
 
   .filter-chip-row {

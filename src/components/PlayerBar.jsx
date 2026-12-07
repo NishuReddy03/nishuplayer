@@ -185,7 +185,11 @@ const PlayerBar = ({
     currentSong,
     queue,
     isPlaying,
+    desiredPlaying,
+    playbackState,
+    playbackError,
     volume,
+    isMuted,
     playbackRate,
     progress,
     isShuffle,
@@ -203,6 +207,7 @@ const PlayerBar = ({
     skipTrack,
     playPrevious,
     setVolume,
+    toggleMute,
     toggleShuffle,
     toggleRepeat,
     toggleAutoplay,
@@ -618,7 +623,7 @@ const PlayerBar = ({
                   LIVE STREAM{hasExplicitDj ? ` · ${djLabel}` : ""}
                 </span>
               )}
-              {stallRecoveryState?.status && stallRecoveryState.status !== "idle" && (
+              {stallRecoveryState?.status && stallRecoveryState.status !== "idle" ? (
                 <span
                   className={`stall-recovery-badge status-${stallRecoveryState.status}`}
                   role="status"
@@ -634,7 +639,24 @@ const PlayerBar = ({
                     </button>
                   )}
                 </span>
-              )}
+              ) : (playbackState === "error" || playbackError) ? (
+                <span className="stall-recovery-badge status-failed" role="status">
+                  <span>{playbackError || "Playback unavailable"}</span>
+                  {retryCurrentTrack && (
+                    <button
+                      type="button"
+                      className="stall-retry-btn"
+                      onClick={retryCurrentTrack}
+                    >
+                      Retry
+                    </button>
+                  )}
+                </span>
+              ) : (desiredPlaying && (playbackState === "loading" || playbackState === "buffering")) ? (
+                <span className="stall-recovery-badge status-buffering" role="status">
+                  <span>{playbackState === "loading" ? "Loading audio..." : "Buffering stream..."}</span>
+                </span>
+              ) : null}
             </div>
             <button
               className="heart-btn"
@@ -943,11 +965,13 @@ const PlayerBar = ({
         {/* Volume Control */}
         <div className="volume-control">
           <button
+            type="button"
             className="util-btn"
-            onClick={() => setVolume(volume === 0 ? 1 : 0)}
-            title={volume === 0 ? "Unmute" : "Mute"}
+            onClick={toggleMute}
+            aria-label={isMuted || volume === 0 ? "Unmute" : "Mute"}
+            title={isMuted || volume === 0 ? "Unmute" : "Mute"}
           >
-            {volume === 0 ? (
+            {isMuted || volume === 0 ? (
               <MuteIcon size={20} />
             ) : (
               <VolumeIcon size={20} />
@@ -960,7 +984,7 @@ const PlayerBar = ({
             onPointerMove={handleVolumePointerMove}
             onPointerUp={() => { volumePointerRef.current = null; }}
           >
-            <div className="volume-fill" style={{ width: `${volume * 100}%` }} />
+            <div className="volume-fill" style={{ width: `${(isMuted ? 0 : volume) * 100}%` }} />
           </div>
         </div>
         {downloadError && <span className="download-error" role="status">{downloadError}</span>}
@@ -1045,7 +1069,7 @@ const PlayerBar = ({
                           LIVE STREAM{hasExplicitDj ? ` · ${djLabel}` : ""}
                         </span>
                       )}
-                      {stallRecoveryState?.status && stallRecoveryState.status !== "idle" && (
+                      {stallRecoveryState?.status && stallRecoveryState.status !== "idle" ? (
                         <div className={`stall-recovery-badge status-${stallRecoveryState.status}`} role="status" style={{ marginTop: 6 }}>
                           <span>{stallRecoveryState.message || "Recovering stream..."}</span>
                           {stallRecoveryState.status === "failed" && retryCurrentTrack && (
@@ -1054,7 +1078,20 @@ const PlayerBar = ({
                             </button>
                           )}
                         </div>
-                      )}
+                      ) : (playbackState === "error" || playbackError) ? (
+                        <div className="stall-recovery-badge status-failed" role="status" style={{ marginTop: 6 }}>
+                          <span>{playbackError || "Playback unavailable"}</span>
+                          {retryCurrentTrack && (
+                            <button type="button" className="stall-retry-btn" onClick={retryCurrentTrack}>
+                              Retry
+                            </button>
+                          )}
+                        </div>
+                      ) : (desiredPlaying && (playbackState === "loading" || playbackState === "buffering")) ? (
+                        <div className="stall-recovery-badge status-buffering" role="status" style={{ marginTop: 6 }}>
+                          <span>{playbackState === "loading" ? "Loading audio..." : "Buffering stream..."}</span>
+                        </div>
+                      ) : null}
                     </div>
                     <span
                       className="quality-source-pill"

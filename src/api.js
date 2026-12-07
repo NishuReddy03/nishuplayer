@@ -1,5 +1,6 @@
 import { getTimeOfDayMood } from "./taste.js";
 import { classifyTrackEras, dedupeTracks, getTrackDedupeKey, upsertCatalogTracks } from "./utils/catalogPool.js";
+import { extractSafeHostname, logPlaybackDiagnostic } from "./utils/audioDiagnostics.js";
 
 const JAMENDO_BASE = "https://api.jamendo.com/v3.0";
 const JAMENDO_CLIENT_ID = import.meta.env.VITE_JAMENDO_CLIENT_ID || "56d30c95";
@@ -48,7 +49,65 @@ const styleTags = [
   "pop", "relaxing", "rock", "sad", "sleep", "workout",
 ];
 
+const JAMENDO_SUSPENDED_TTL_MS = 5 * 60 * 1000;
+
+const providerHealth = {
+  jamendo: { status: "unknown", reason: "", code: null, checkedAt: 0 },
+  audius: { status: "unknown", reason: "", checkedAt: 0 },
+  archive: { status: "unknown", reason: "", checkedAt: 0 },
+  itunes: { status: "unknown", reason: "", checkedAt: 0 },
+  radio: { status: "unknown", reason: "", checkedAt: 0 },
+};
+
+const updateProviderHealth = (provider, status, details = {}) => {
+  if (!providerHealth[provider]) return;
+  const previousStatus = providerHealth[provider].status;
+  providerHealth[provider] = {
+    ...providerHealth[provider],
+    status,
+    reason: details.reason || "",
+    code: details.code ?? null,
+    checkedAt: Date.now(),
+  };
+  if (status === "suspended" && previousStatus !== "suspended") {
+    logPlaybackDiagnostic("provider_suspended", {
+      provider,
+      httpStatus: details.httpStatus ?? 200,
+      rejectionReason: details.reason || "Provider API suspended",
+    }, "warn");
+  }
+};
+
+const isJamendoCircuitOpen = () => (
+  providerHealth.jamendo.status === "suspended"
+  && (Date.now() - providerHealth.jamendo.checkedAt) < JAMENDO_SUSPENDED_TTL_MS
+);
+
+export const getProviderHealthStatus = () => Object.fromEntries(
+  Object.entries(providerHealth).map(([key, value]) => [key, { ...value }]),
+);
+
+export const resetProviderHealthStatus = () => {
+  Object.keys(providerHealth).forEach((key) => {
+    providerHealth[key] = { status: "unknown", reason: "", code: null, checkedAt: 0 };
+  });
+};
+
+const inferProviderFromUrl = (url = "") => {
+  const host = extractSafeHostname(url);
+  if (host.includes("jamendo.com")) return "jamendo";
+  if (host.includes("audius")) return "audius";
+  if (host.includes("archive.org")) return "archive";
+  if (host.includes("itunes.apple.com")) return "itunes";
+  if (host.includes("radio-browser.info")) return "radio";
+  return "";
+};
+
 const fetchJson = async (url, timeout = 10000, options = {}) => {
+  const provider = inferProviderFromUrl(url);
+  if (provider === "jamendo" && isJamendoCircuitOpen()) {
+    return null;
+  }
   try {
     const response = await fetch(url, {
       ...options,
@@ -56,12 +115,42 @@ const fetchJson = async (url, timeout = 10000, options = {}) => {
       cache: "no-store",
     });
     if (!response.ok) {
-      console.warn(`Music API request failed (${response.status}): ${url}`);
+      if (provider) {
+        updateProviderHealth(provider, "error", {
+          reason: `HTTP ${response.status}`,
+          httpStatus: response.status,
+        });
+      }
+      logPlaybackDiagnostic("api_http_error", {
+        provider: provider || "catalog-api",
+        url,
+        httpStatus: response.status,
+        rejectionReason: `HTTP ${response.status}`,
+      }, "warn");
       return null;
     }
-    return await response.json();
+    const payload = await response.json();
+    if (provider === "jamendo" && payload?.headers?.status && payload.headers.status !== "success") {
+      const code = payload.headers.code;
+      const reason = payload.headers.error_message || "Jamendo API error";
+      if (code === 11 || /suspended/i.test(reason)) {
+        updateProviderHealth("jamendo", "suspended", { code, reason });
+      } else {
+        updateProviderHealth("jamendo", "error", { code, reason });
+      }
+    } else if (provider) {
+      updateProviderHealth(provider, "ok");
+    }
+    return payload;
   } catch (error) {
-    console.warn("Music API request failed:", error);
+    if (provider) {
+      updateProviderHealth(provider, "error", { reason: error?.message || "Network timeout" });
+    }
+    logPlaybackDiagnostic("api_network_error", {
+      provider: provider || "catalog-api",
+      url,
+      rejectionReason: `${error?.name || "Error"}: ${error?.message || "Request failed"}`,
+    }, "warn");
     return null;
   }
 };
@@ -126,7 +215,6 @@ const getJamendoTracks = async ({
 
   const data = await fetchJson(`${JAMENDO_BASE}/tracks/?${params}`);
   if (data?.headers?.status !== "success") {
-    if (data?.headers?.error_message) console.warn("Jamendo API:", data.headers.error_message);
     return [];
   }
   return (data.results || []).map(mapJamendoTrack).filter((song) => song.url);
@@ -853,11 +941,14 @@ const getArchiveTracks = async ({
   newest = false,
   sortBy = "",
 } = {}) => {
+  const OPEN_ARCHIVE_FILTER = "-access-restricted-item:true AND -collection:stream_only";
+  const baseQuery = query || "mediatype:(audio) AND format:(MP3) AND (collection:opensource_audio OR collection:netlabels)";
+  const sanitizedQuery = /access-restricted-item/i.test(baseQuery)
+    ? baseQuery
+    : `(${baseQuery}) AND ${OPEN_ARCHIVE_FILTER}`;
+
   const params = new URLSearchParams();
-  params.set(
-    "q",
-    query || "mediatype:(audio) AND format:(MP3)",
-  );
+  params.set("q", sanitizedQuery);
   ["identifier", "title", "creator", "publicdate", "date", "downloads"].forEach((field) => params.append("fl[]", field));
   params.set("rows", "100");
   params.set("page", String(page + 1));
@@ -870,7 +961,7 @@ const getArchiveTracks = async ({
 
   const data = await withArchiveSlot(() => fetchJson(`${ARCHIVE_BASE}/advancedsearch.php?${params}`, 8000));
   const items = data?.response?.docs || [];
-  const resolveCap = Math.min(items.length, Math.max(8, Math.min(limit, 12)));
+  const resolveCap = Math.min(items.length, Math.max(10, Math.min(limit * 2, 18)));
   const itemsWithMetadata = await mapWithConcurrency(
     items.slice(0, resolveCap),
     MAX_ARCHIVE_CONCURRENCY,
@@ -881,9 +972,16 @@ const getArchiveTracks = async ({
         metadata = await withArchiveSlot(() => fetchJson(`${ARCHIVE_BASE}/metadata/${encodeURIComponent(item.identifier)}`, 4500));
         if (metadata) archiveMetadataCache.set(item.identifier, metadata);
       }
-      const mp3 = metadata?.files?.find((file) => file.name?.toLowerCase().endsWith(".mp3"));
-      if (!metadata || !mp3) return null;
-      return mapArchiveItem(item, metadata.metadata || {}, mp3);
+      if (!metadata) return null;
+      const meta = metadata.metadata || {};
+      if (meta["access-restricted-item"] === "true" || meta.access_restricted_item === "true") {
+        return null;
+      }
+      const mp3 = metadata?.files?.find(
+        (file) => file?.name?.toLowerCase().endsWith(".mp3") && file?.private !== "true" && file?.private !== true,
+      );
+      if (!mp3) return null;
+      return mapArchiveItem(item, meta, mp3);
     },
   );
   return itemsWithMetadata.filter(Boolean).slice(0, limit);
@@ -911,14 +1009,21 @@ const relevanceScore = (song, language) => {
 };
 
 const combineSongs = (collections, limit = 400, language = "", newest = false) => {
-  const deduped = dedupeTracks(collections.flat());
+  const raw = collections.flat();
+  const fullFirst = [
+    ...raw.filter((song) => song && !song.isPreviewOnly && song.playability !== "preview"),
+    ...raw.filter((song) => song && (song.isPreviewOnly || song.playability === "preview")),
+  ];
+  const deduped = dedupeTracks(fullFirst);
   const ranked = deduped.map((song, index) => ({
     song,
     index,
+    isPreview: Boolean(song.isPreviewOnly || song.playability === "preview"),
     score: relevanceScore(song, language),
   }));
   return ranked
     .sort((left, right) => {
+      if (left.isPreview !== right.isPreview) return Number(left.isPreview) - Number(right.isPreview);
       if (newest) {
         const leftDate = Date.parse(left.song.releaseDate || "") || 0;
         const rightDate = Date.parse(right.song.releaseDate || "") || 0;
@@ -1007,6 +1112,9 @@ const getLanguageTracks = async (language, { newest = false, limit = 160, page =
         page,
       }),
       getJamendoTracks({ language: "en", order, limit: 200, page, ...releaseOptions }),
+      ...(page === 0
+        ? [getItunesDiscoveryTracks({ term: "english hits", media: "music", limit: 25, country: "US", language: "english" })]
+        : []),
     ]
     : (() => {
       if (languageKey === "all") {
@@ -1019,6 +1127,9 @@ const getLanguageTracks = async (language, { newest = false, limit = 160, page =
             limit: 100,
             page,
           }),
+          ...(page === 0
+            ? [getItunesDiscoveryTracks({ term: "top songs", media: "music", limit: 25, country: "IN", language: "global" })]
+            : []),
         ];
       }
       const { search } = languageQueries[languageKey] || languageQueries.hindi;
@@ -1040,6 +1151,15 @@ const getLanguageTracks = async (language, { newest = false, limit = 160, page =
         getJamendoTracks({ search, order, limit: 200, page, ...releaseOptions }),
         getJamendoTracks({ fuzzytags: [search, "indian"], order, limit: 200, page, ...releaseOptions }),
         getArchiveTracks({ query: archiveLanguageQuery(search), limit: 24, page, newest }),
+        ...(page === 0
+          ? [getItunesDiscoveryTracks({
+            term: `${search} songs`,
+            media: "music",
+            limit: 25,
+            country: "IN",
+            language: languageKey,
+          })]
+          : []),
       ];
     })();
 
@@ -1857,6 +1977,21 @@ export const searchDeepSongs = async ({
       emitProgress();
       return tagged;
     }),
+    ...(page === 0
+      ? [getItunesDiscoveryTracks({
+        term: effectiveQuery,
+        media: "music",
+        limit: 25,
+        country: "IN",
+      }).then((tracks) => {
+        const playable = tracks
+          .filter((track) => track?.url)
+          .map((track) => ({ ...track, eraTags: classifyTrackEras(track, eraKey) }));
+        streamedTracks = dedupeTracks([...streamedTracks, ...playable]);
+        emitProgress();
+        return playable;
+      })]
+      : []),
   ];
 
   const metaPromises = page === 0
@@ -1879,8 +2014,13 @@ export const searchDeepSongs = async ({
 
   await Promise.allSettled([...trackPromises, ...metaPromises]);
 
+  const dedupedAll = dedupeTracks([
+    ...streamedTracks.filter((track) => track && !track.isPreviewOnly && track.playability !== "preview"),
+    ...streamedTracks.filter((track) => track && (track.isPreviewOnly || track.playability === "preview")),
+  ]);
+
   return {
-    tracks: dedupeTracks(streamedTracks).slice(0, limit),
+    tracks: dedupedAll.slice(0, limit),
     albums: streamedAlbums,
     musicians: streamedMusicians,
   };

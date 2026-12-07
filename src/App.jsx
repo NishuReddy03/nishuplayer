@@ -167,6 +167,9 @@ const App = () => {
     activeLanguage,
     playlists,
     playbackSessionToken,
+    desiredPlaying,
+    playbackState,
+    playbackError,
     accentPreset,
     miniPlayerLayout,
     autoCacheLiked,
@@ -227,6 +230,7 @@ const App = () => {
   const {
     audioRef,
     setAudioSource,
+    loadAndPlay,
     play,
     pause,
     setVolume: setAudioVolume,
@@ -579,34 +583,48 @@ const App = () => {
     }
   }, [isMobile, isMobileAudioBlocked]);
 
-  // Set audio source when current song changes
-  React.useEffect(() => {
-    if (currentSong?.url) {
-      console.log("Setting audio source for:", currentSong.title);
-      setAudioSource(currentSong);
-    } else if (currentSong && !currentSong.url) {
-      console.warn("Current song has no URL, skipping...");
-      skipFailedTrack();
-    }
-  }, [currentSong, setAudioSource, skipFailedTrack]);
+  const lastPlaybackSessionKeyRef = React.useRef("");
+  const lastDesiredPlayingRef = React.useRef(false);
 
-  // Handle play/pause state changes
+  // Synchronize source loading and playback in a single serialized coordinator so
+  // setAudioSource() and play() never race or trigger AbortError on rapid switching.
   React.useEffect(() => {
-    const handlePlayPause = async () => {
-      if (isPlaying && currentSong?.url) {
-        console.log("Attempting to play:", currentSong.title);
-        const playSuccess = await play();
-        if (playSuccess === false && isMobile) {
-          // On mobile, if play fails, keep the UI showing as playing but show blocked message
-          console.warn("Mobile audio blocked, keeping UI in playing state");
-        }
-      } else if (!isPlaying) {
+    const songKey = currentSong
+      ? `${currentSong.id || ""}::${currentSong.url || ""}::${playbackSessionToken || 0}`
+      : "";
+
+    if (!currentSong) {
+      if (lastPlaybackSessionKeyRef.current) {
+        lastPlaybackSessionKeyRef.current = "";
+        lastDesiredPlayingRef.current = false;
         pause();
       }
-    };
+      return;
+    }
 
-    handlePlayPause();
-  }, [isPlaying, currentSong, play, pause, isMobile]);
+    if (!currentSong.url || currentSong.playability === "unavailable" || currentSong.playability === "external") {
+      lastPlaybackSessionKeyRef.current = songKey;
+      lastDesiredPlayingRef.current = false;
+      pause();
+      return;
+    }
+
+    const isNewSession = songKey !== lastPlaybackSessionKeyRef.current;
+    const prevDesired = lastDesiredPlayingRef.current;
+    lastDesiredPlayingRef.current = Boolean(desiredPlaying);
+
+    if (isNewSession) {
+      lastPlaybackSessionKeyRef.current = songKey;
+      void loadAndPlay(currentSong, { shouldPlay: Boolean(desiredPlaying), savedTime: 0 });
+      return;
+    }
+
+    if (desiredPlaying && !prevDesired) {
+      void play();
+    } else if (!desiredPlaying && prevDesired) {
+      pause();
+    }
+  }, [currentSong, desiredPlaying, loadAndPlay, pause, play, playbackSessionToken]);
 
   // Handle volume changes
   React.useEffect(() => {
@@ -724,32 +742,6 @@ const App = () => {
       });
     };
   }, [audioRef, currentSong, isPlaying, playNext, playPrevious, pausePlayback, setProgress, togglePlayPause]);
-
-  // Handle progress updates from audio element
-  const handleAudioProgress = React.useCallback(() => {
-    if (audioRef.current && audioRef.current.duration && !isNaN(audioRef.current.duration) && audioRef.current.duration > 0) {
-      const currentTime = audioRef.current.currentTime;
-      const duration = audioRef.current.duration;
-      const newProgress = currentTime / duration;
-      if (!isNaN(newProgress)) {
-        setProgress(Math.min(1, Math.max(0, newProgress)));
-      }
-    }
-  }, [setProgress, audioRef]);
-
-  // Listen to audio progress and events (stall/error recovery is handled by useAudio)
-  React.useEffect(() => {
-    const audio = audioRef.current;
-    if (!audio) return;
-
-    audio.addEventListener("timeupdate", handleAudioProgress);
-    audio.addEventListener("ended", playNext);
-
-    return () => {
-      audio.removeEventListener("timeupdate", handleAudioProgress);
-      audio.removeEventListener("ended", playNext);
-    };
-  }, [audioRef, handleAudioProgress, playNext]);
 
   // Handle seeking - only when initiated by user manually in the UI
   // The store's setProgress action should potentially distinguish between 

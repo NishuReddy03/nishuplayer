@@ -9,6 +9,15 @@ export const formatSourceBadge = (song) => {
   if (song?.isLive || song?.live || song?.streamType === "live" || song?.source === "Live Radio") {
     return "Live Radio";
   }
+  if (song?.playability === "external") {
+    return `${song?.source || "External"} (External)`;
+  }
+  if (song?.playability === "unavailable" || !song?.url) {
+    return `${song?.source || "Catalog"} (Unavailable)`;
+  }
+  if (song?.source === "iTunes" || song?.playability === "preview" || song?.previewOnly) {
+    return "iTunes 30s Preview";
+  }
   if (song?.source === "Jamendo" || id.startsWith("jam-")) {
     return "Jamendo CC";
   }

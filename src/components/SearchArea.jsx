@@ -197,58 +197,71 @@ const SearchArea = ({ searchQuery, onOpenAlbum, onOpenMusician }) => {
         )}
 
         <div className="songs-grid">
-          {results.tracks.map((song) => (
-            <div key={song.id} className="song-card">
-              <div className="song-image-container">
-                <CoverImage src={song.image} alt={song.title} className="song-image" loading="lazy" />
-                <button
-                  className="card-play-btn"
-                  type="button"
-                  aria-label={`Play ${song.title}`}
-                  onClick={() => handlePlaySong(song)}
-                >
-                  <PlayIcon size={24} />
-                </button>
-              </div>
-              <div className="song-info-card">
-                <button type="button" className="entity-title-link song-title-card text-ellipsis" onClick={() => handlePlaySong(song)}>{song.title}</button>
-                <button
-                  type="button"
-                  className="song-artist-card text-ellipsis entity-subtitle-link"
-                  onClick={() => onOpenMusician({ id: song.artistId, name: song.artist, source: song.source })}
-                >
-                  {song.artist}
-                </button>
-                {song.albumId && (
+          {results.tracks.map((song) => {
+            const isPlayableTrack = Boolean(song.url)
+              && song.playability !== "unavailable"
+              && song.playability !== "external";
+            return (
+              <div key={song.id} className="song-card">
+                <div className="song-image-container">
+                  <CoverImage src={song.image} alt={song.title} className="song-image" loading="lazy" />
+                  <button
+                    className="card-play-btn"
+                    type="button"
+                    disabled={!isPlayableTrack}
+                    aria-label={isPlayableTrack ? `Play ${song.title}` : `${song.title} unavailable`}
+                    onClick={() => isPlayableTrack && handlePlaySong(song)}
+                  >
+                    <PlayIcon size={24} />
+                  </button>
+                </div>
+                <div className="song-info-card">
                   <button
                     type="button"
-                    className="entity-subtitle-link text-ellipsis"
-                    onClick={() => onOpenAlbum({
-                      id: song.albumId,
-                      title: song.album,
-                      artist: song.artist,
-                      artistId: song.artistId,
-                      image: song.image,
-                      source: song.source,
-                    })}
+                    className="entity-title-link song-title-card text-ellipsis"
+                    disabled={!isPlayableTrack}
+                    onClick={() => isPlayableTrack && handlePlaySong(song)}
                   >
-                    {song.album}
+                    {song.title}
                   </button>
-                )}
-                <div className="song-meta-row">
-                  <span className="song-source-badge source-license-pill">
-                    {formatSourceBadge(song)}
-                  </span>
-                  {song.releaseDate && (
-                    <span className="song-year-badge">
-                      {String(song.releaseDate).slice(0, 4)}
-                    </span>
+                  <button
+                    type="button"
+                    className="song-artist-card text-ellipsis entity-subtitle-link"
+                    onClick={() => onOpenMusician({ id: song.artistId, name: song.artist, source: song.source })}
+                  >
+                    {song.artist}
+                  </button>
+                  {song.albumId && (
+                    <button
+                      type="button"
+                      className="entity-subtitle-link text-ellipsis"
+                      onClick={() => onOpenAlbum({
+                        id: song.albumId,
+                        title: song.album,
+                        artist: song.artist,
+                        artistId: song.artistId,
+                        image: song.image,
+                        source: song.source,
+                      })}
+                    >
+                      {song.album}
+                    </button>
                   )}
+                  <div className="song-meta-row">
+                    <span className="song-source-badge source-license-pill">
+                      {formatSourceBadge(song)}
+                    </span>
+                    {song.releaseDate && (
+                      <span className="song-year-badge">
+                        {String(song.releaseDate).slice(0, 4)}
+                      </span>
+                    )}
+                  </div>
+                  <OfflinePinButton song={song} compact />
                 </div>
-                <OfflinePinButton song={song} compact />
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
 
         {results.albums.length > 0 && (

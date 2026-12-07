@@ -149,7 +149,12 @@ export const musicStore = createStore((setState, getState) => {
     queue: [],
     playbackSessionToken: 0,
     isPlaying: false,
+    desiredPlaying: false,
+    playbackState: "idle",
+    playbackError: "",
     volume: 1,
+    lastVolumeBeforeMute: 1,
+    isMuted: false,
     playbackRate: 1,
     progress: 0,
     isShuffle: false,
@@ -221,11 +226,14 @@ export const musicStore = createStore((setState, getState) => {
 
       setState((state) => {
         const resolvedSong = options?.skipPinLookup ? song : applyPinnedVersion(song);
+        const hasPlayableUrl = Boolean(resolvedSong?.url)
+          && resolvedSong?.playability !== "unavailable"
+          && resolvedSong?.playability !== "external";
         const nextQueue = resolvedSong.isLive
           ? (queue || state.queue)
           : buildMeldUpNextQueue(resolvedSong, queue || state.queue, state);
 
-        // Add to history
+        // Add to history only for valid tracks
         const newHistory = [resolvedSong, ...state.history.filter((s) => s.id !== resolvedSong.id)].slice(0, 50);
         const nextPlayCounts = resolvedSong.local
           ? state.playCounts
@@ -248,7 +256,14 @@ export const musicStore = createStore((setState, getState) => {
           activeAudioQuality: resolvedSong.audioQuality || null,
           queue: nextQueue,
           playbackSessionToken: (state.playbackSessionToken || 0) + 1,
-          isPlaying: true,
+          isPlaying: false,
+          desiredPlaying: hasPlayableUrl,
+          playbackState: hasPlayableUrl ? "loading" : "error",
+          playbackError: hasPlayableUrl
+            ? ""
+            : (resolvedSong?.playability === "external"
+              ? "External provider playback is not available directly inside NishuPlayer."
+              : "Track has no playable stream URL."),
           progress: Math.max(0, Math.min(1, Number(initialProgress) || 0)),
           history: newHistory,
           playCounts: nextPlayCounts,
@@ -517,13 +532,19 @@ export const musicStore = createStore((setState, getState) => {
 
       if (!currentSong) return;
       if (queue.length === 0) {
-        setState({ isPlaying: false, progress: 0 });
+        setState({ isPlaying: false, desiredPlaying: false, playbackState: "idle", progress: 0 });
         return;
       }
 
       if (isRepeat) {
         // Repeat current song
-        setState({ progress: 0, isPlaying: true });
+        setState({
+          progress: 0,
+          desiredPlaying: true,
+          playbackState: "loading",
+          playbackError: "",
+          playbackSessionToken: (state.playbackSessionToken || 0) + 1,
+        });
         return;
       }
 
@@ -557,7 +578,7 @@ export const musicStore = createStore((setState, getState) => {
         if (refilledNextSong) {
           refreshed.playSong(refilledNextSong, refreshed.queue);
         } else {
-          setState({ isPlaying: false, progress: 0 });
+          setState({ isPlaying: false, desiredPlaying: false, playbackState: "idle", progress: 0 });
         }
       } else if (autoplay) {
         // Queue ended, try autoplay
@@ -567,15 +588,15 @@ export const musicStore = createStore((setState, getState) => {
           if (suggestions && suggestions.length > 0) {
             state.playSong(suggestions[0], suggestions);
           } else {
-            setState({ isPlaying: false, progress: 0 });
+            setState({ isPlaying: false, desiredPlaying: false, playbackState: "idle", progress: 0 });
           }
         } catch (error) {
           console.error("Autoplay failed:", error);
-          setState({ isPlaying: false, progress: 0 });
+          setState({ isPlaying: false, desiredPlaying: false, playbackState: "idle", progress: 0 });
         }
       } else {
         // End of queue
-        setState({ isPlaying: false, progress: 0 });
+        setState({ isPlaying: false, desiredPlaying: false, playbackState: "idle", progress: 0 });
       }
     },
 
@@ -608,47 +629,89 @@ export const musicStore = createStore((setState, getState) => {
       if (nextSong) {
         state.playSong(nextSong, queue);
       } else {
-        setState({ isPlaying: false, progress: 0, isRepeat: false });
+        setState({ isPlaying: false, desiredPlaying: false, playbackState: "error", progress: 0, isRepeat: false });
       }
     },
 
     // Action: Play previous song
     playPrevious: () => {
       const state = getState();
-      const { queue, currentSong, progress } = state;
+      const { queue, history, currentSong, progress } = state;
 
-      if (!currentSong || queue.length === 0) return;
+      if (!currentSong) return;
 
       // If more than 3 seconds elapsed, reset to beginning
-      if (progress * currentSong.duration > 3) {
+      if ((Number(progress) || 0) * (Number(currentSong.duration) || 0) > 3) {
         setState({ progress: 0 });
         return;
       }
 
-      // Go to previous song
+      // Check queue first; if Meld re-centered currentSong at index 0, fall back to history[1].
       const currentIndex = queue.findIndex((s) => s.id === currentSong.id);
       const previousIndex = currentIndex - 1;
 
-      if (previousIndex >= 0) {
+      if (previousIndex >= 0 && queue[previousIndex]) {
         state.playSong(queue[previousIndex], queue);
       } else {
-        setState({ progress: 0 });
+        const previousFromHistory = (history || []).find((s) => s?.id && s.id !== currentSong.id && s.url);
+        if (previousFromHistory) {
+          state.playSong(previousFromHistory, queue);
+        } else {
+          setState({ progress: 0 });
+        }
       }
     },
 
     // Action: Toggle play/pause
     togglePlayPause: () => {
       const state = getState();
-      if (state.currentSong) {
-        setState({ isPlaying: !state.isPlaying });
+      if (!state.currentSong) return;
+      const activelyEngaged = state.isPlaying || state.desiredPlaying || state.playbackState === "loading" || state.playbackState === "buffering";
+      if (activelyEngaged) {
+        setState({ desiredPlaying: false, isPlaying: false, playbackState: "paused" });
+      } else {
+        setState({ desiredPlaying: true, playbackState: "loading", playbackError: "" });
       }
     },
 
     // Action: Stop playback without toggling its current state
-    pausePlayback: () => setState({ isPlaying: false }),
+    pausePlayback: () => setState((state) => ({
+      desiredPlaying: false,
+      isPlaying: false,
+      playbackState: state.currentSong ? "paused" : "idle",
+    })),
+
+    // Action: Synchronize playback state with authoritative media element events
+    setPlaybackStatus: (patch = {}) => setState((state) => {
+      const next = {};
+      if ("isPlaying" in patch) next.isPlaying = Boolean(patch.isPlaying);
+      if ("desiredPlaying" in patch) next.desiredPlaying = Boolean(patch.desiredPlaying);
+      if ("playbackState" in patch) next.playbackState = patch.playbackState;
+      if ("playbackError" in patch) next.playbackError = String(patch.playbackError || "");
+      return Object.keys(next).length ? next : state;
+    }),
 
     // Action: Set volume
-    setVolume: (volume) => setState({ volume }),
+    setVolume: (volume) => {
+      const clamped = Math.max(0, Math.min(1, Number(volume) || 0));
+      setState((state) => ({
+        volume: clamped,
+        isMuted: clamped === 0,
+        lastVolumeBeforeMute: clamped > 0 ? clamped : state.lastVolumeBeforeMute,
+      }));
+    },
+
+    // Action: Toggle mute cleanly without losing preferred volume
+    toggleMute: () => setState((state) => {
+      if (state.isMuted || state.volume === 0) {
+        const restored = state.lastVolumeBeforeMute > 0 ? state.lastVolumeBeforeMute : 1;
+        return { isMuted: false, volume: restored };
+      }
+      return {
+        isMuted: true,
+        lastVolumeBeforeMute: state.volume > 0 ? state.volume : state.lastVolumeBeforeMute,
+      };
+    }),
 
     // Action: Set playback speed
     setPlaybackRate: (playbackRate) => setState({ playbackRate }),
@@ -1166,7 +1229,9 @@ export const useMusicStoreWithActions = () => {
     playPrevious: s.playPrevious,
     togglePlayPause: s.togglePlayPause,
     pausePlayback: s.pausePlayback,
+    setPlaybackStatus: s.setPlaybackStatus,
     setVolume: s.setVolume,
+    toggleMute: s.toggleMute,
     setPlaybackRate: s.setPlaybackRate,
     setProgress: s.setProgress,
     seekTo: s.seekTo,

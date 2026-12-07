@@ -168,15 +168,43 @@ const notifyChanged = () => {
   globalThis.dispatchEvent?.(new CustomEvent(CHANGE_EVENT));
 };
 
-const cacheResponse = async (cache, url) => {
+const cacheResponse = async (cache, url, { expectAudio = true } = {}) => {
   if (!url || url.startsWith("data:") || url.startsWith("blob:")) return false;
   const existing = await cache.match(url, { ignoreVary: true });
-  if (existing) return true;
+  if (existing) {
+    const existingOk = existing.ok || (existing.status === 206 && isFullRange206(existing));
+    const existingType = existing.headers?.get?.("content-type") || "";
+    const validType = !expectAudio || isAllowedPrefetchContentType(existingType, DEFAULT_PREFETCH_POLICY.allowedContentTypes);
+    if (existingOk && validType) return true;
+    await cache.delete(url, { ignoreVary: true }).catch(() => {});
+  }
   const response = await fetch(url, { mode: "cors", credentials: "omit" });
-  if (!response.ok || response.type === "opaque") {
+  if (response.type === "opaque" || (!response.ok && response.status !== 206)) {
+    response.body?.cancel?.().catch(() => {});
     throw new Error(`This provider does not allow offline caching (${response.status || response.type}).`);
   }
-  await cache.put(url, response.clone());
+  if (response.status === 206 && !isFullRange206(response)) {
+    response.body?.cancel?.().catch(() => {});
+    throw new Error("Partial 206 stream response cannot be cached as a full offline track.");
+  }
+  const contentType = response.headers?.get?.("content-type") || "";
+  if (expectAudio && !isAllowedPrefetchContentType(contentType, DEFAULT_PREFETCH_POLICY.allowedContentTypes)) {
+    response.body?.cancel?.().catch(() => {});
+    throw new Error(`Provider returned non-audio content (${contentType || "unknown"}).`);
+  }
+  const cloned = response.clone();
+  const blob = await response.blob();
+  if (!blob || blob.size === 0) {
+    throw new Error("Provider returned an empty audio file.");
+  }
+  try {
+    await cache.put(url, cloned);
+  } catch (error) {
+    if (error?.name === "QuotaExceededError") {
+      throw new Error("Offline storage quota exceeded. Clear unpinned cache and retry.");
+    }
+    throw error;
+  }
   return true;
 };
 
@@ -261,9 +289,10 @@ export const getCachedAudioObjectUrl = async (url) => {
   const existingUrl = objectUrls.get(url);
   if (existingUrl) return existingUrl;
 
+  let cache = null;
   let response = null;
   try {
-    const cache = await caches.open(AUDIO_CACHE_NAME);
+    cache = await caches.open(AUDIO_CACHE_NAME);
     response = await cache.match(url, { ignoreVary: true });
     if (!response && /^http:\/\//i.test(url)) {
       response = await cache.match(url.replace(/^http:\/\//i, "https://"), { ignoreVary: true });
@@ -276,7 +305,21 @@ export const getCachedAudioObjectUrl = async (url) => {
   }
   if (!response) return null;
 
-  const objectUrl = URL.createObjectURL(await response.blob());
+  const isPartial = response.status === 206 && !isFullRange206(response);
+  const contentType = response.headers?.get?.("content-type") || "";
+  const validType = isAllowedPrefetchContentType(contentType, DEFAULT_PREFETCH_POLICY.allowedContentTypes);
+  if (response.type === "opaque" || (!response.ok && response.status !== 206) || isPartial || !validType) {
+    await cache?.delete(url, { ignoreVary: true }).catch(() => {});
+    return null;
+  }
+
+  const blob = await response.blob();
+  if (!blob || blob.size === 0) {
+    await cache?.delete(url, { ignoreVary: true }).catch(() => {});
+    return null;
+  }
+
+  const objectUrl = URL.createObjectURL(blob);
   objectUrls.set(url, objectUrl);
   return objectUrl;
 };
@@ -296,10 +339,10 @@ export const pinTrackOffline = async (song) => {
     throw new Error("This track cannot be saved for offline listening.");
   }
   const cache = await caches.open(AUDIO_CACHE_NAME);
-  await cacheResponse(cache, song.url);
+  await cacheResponse(cache, song.url, { expectAudio: true });
   if (song.image) {
     try {
-      await cacheResponse(cache, song.image);
+      await cacheResponse(cache, song.image, { expectAudio: false });
     } catch (error) {
       console.warn("Could not cache offline cover art:", error);
     }
@@ -563,7 +606,7 @@ export const prefetchTrackToCache = async (song, { signal, wifiOnly, policy } = 
 const persistPrefetchMetadata = async (song, cache) => {
   if (song.image) {
     try {
-      await cacheResponse(cache, song.image);
+      await cacheResponse(cache, song.image, { expectAudio: false });
     } catch {
       // Cover art caching is optional for prefetch.
     }

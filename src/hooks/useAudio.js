@@ -10,6 +10,10 @@ import {
   applyPinnedVersion,
   findAlternativeStreams,
 } from "../utils/meldEngine.js";
+import {
+  extractSafeHostname,
+  logPlaybackDiagnostic,
+} from "../utils/audioDiagnostics.js";
 
 export const EQ_PRESETS = {
   Flat: [0, 0, 0, 0, 0],
@@ -47,7 +51,17 @@ const EQ_LABELS = [
   "12 kHz Brilliance",
 ];
 
-const secureUrl = (url) => String(url || "").replace(/^http:\/\//i, "https://");
+const isLoopbackHttp = (url) => /^http:\/\/(?:127\.0\.0\.1|localhost)(?::|\/|$)/i.test(String(url || ""));
+
+const secureUrl = (url) => {
+  const value = String(url || "").trim();
+  if (!value) return "";
+  if (isLoopbackHttp(value)) return value;
+  if (typeof window !== "undefined" && window.location?.protocol === "https:" && /^http:\/\//i.test(value)) {
+    return value.replace(/^http:\/\//i, "https://");
+  }
+  return value;
+};
 
 const readStoredTempoPreset = () => {
   try {
@@ -98,7 +112,12 @@ export const useAudio = () => {
   const audioRef = React.useRef(null);
   const secondAudioRef = React.useRef(null);
   const originalAudioRef = React.useRef(null);
+  const nativeFallbackAudioRef = React.useRef(null);
   const activeDeckRef = React.useRef(null);
+  const activeLoadPromiseRef = React.useRef(Promise.resolve(true));
+  const sourceAbortRef = React.useRef(null);
+  const isSwitchingFallbackRef = React.useRef(false);
+  const isLoadingSourceRef = React.useRef(false);
   const sourceNodesRef = React.useRef([]);
   const deckGainsRef = React.useRef([]);
   const deckBassFiltersRef = React.useRef([]);
@@ -513,6 +532,68 @@ export const useAudio = () => {
     }, 60);
   }, [setDeckLevel]);
 
+  const resetDeckElement = React.useCallback((deck) => {
+    if (!deck) return;
+    deck.pause();
+    deck.removeAttribute("src");
+    try {
+      deck.load();
+    } catch {
+      // Ignore load errors while resetting an idle deck.
+    }
+  }, []);
+
+  const syncTempoOnAllDecks = React.useCallback((presetOverride) => {
+    const preset = presetOverride || TEMPO_PRESETS[tempoPresetRef.current] || TEMPO_PRESETS.original;
+    const storeRate = musicStore.getState().playbackRate;
+    const rate = preset.id === "original" && Number(storeRate) > 0 ? Number(storeRate) : preset.rate;
+    [originalAudioRef.current, secondAudioRef.current, nativeFallbackAudioRef.current].forEach((audio) => {
+      applyPlaybackTempoToAudio(audio, preset, rate);
+    });
+  }, []);
+
+  const setVolumeOnDecks = React.useCallback((volume, isMuted) => {
+    const muted = Boolean(isMuted);
+    const clampedVolume = muted ? 0 : Math.max(0, Math.min(1, Number(volume) ?? 1));
+    const activeDeck = activeDeckRef.current || audioRef.current;
+    const isNativeActive = Boolean(nativeFallbackAudioRef.current && activeDeck === nativeFallbackAudioRef.current);
+
+    if (gainNodeRef.current && audioContextRef.current && !isNativeActive) {
+      gainNodeRef.current.gain.setTargetAtTime(
+        clampedVolume * MAKEUP_GAIN_FACTOR,
+        audioContextRef.current.currentTime,
+        0.025,
+      );
+      [originalAudioRef.current, secondAudioRef.current].forEach((audio) => {
+        if (audio) {
+          audio.volume = 1;
+          audio.muted = muted;
+        }
+      });
+      if (nativeFallbackAudioRef.current) {
+        nativeFallbackAudioRef.current.volume = clampedVolume;
+        nativeFallbackAudioRef.current.muted = true;
+      }
+      return;
+    }
+
+    if (crossfadeRef.current && !isNativeActive) {
+      const elapsed = Math.min(1, (performance.now() - crossfadeRef.current.startedAt) / crossfadeRef.current.duration);
+      const { outgoing: outgoingLevel, incoming: incomingLevel } = getCrossfadeLevels(elapsed, crossfadeRef.current.style);
+      crossfadeRef.current.outgoing.volume = clampedVolume * outgoingLevel;
+      crossfadeRef.current.incoming.volume = clampedVolume * incomingLevel;
+      crossfadeRef.current.outgoing.muted = muted;
+      crossfadeRef.current.incoming.muted = muted;
+      return;
+    }
+
+    [originalAudioRef.current, secondAudioRef.current, nativeFallbackAudioRef.current].forEach((audio) => {
+      if (!audio) return;
+      audio.volume = clampedVolume;
+      audio.muted = muted || (nativeFallbackAudioRef.current && audio !== activeDeck && !isNativeActive);
+    });
+  }, []);
+
   const loadSourceWithSeek = React.useCallback((audio, src, savedTime, signal) => (
     new Promise((resolve) => {
       let settled = false;
@@ -521,10 +602,15 @@ export const useAudio = () => {
         settled = true;
         audio.removeEventListener("loadedmetadata", onMetadata);
         audio.removeEventListener("canplay", onCanPlay);
+        audio.removeEventListener("loadeddata", onCanPlay);
         audio.removeEventListener("error", onErr);
         signal?.removeEventListener("abort", onAbort);
         window.clearTimeout(timeoutId);
-        resolve();
+        resolve({
+          ok: !audio.error && audio.readyState >= 2 && !signal?.aborted,
+          errorCode: audio.error?.code || null,
+          aborted: Boolean(signal?.aborted),
+        });
       };
       const onMetadata = () => {
         if (savedTime > 0 && Number.isFinite(audio.duration) && savedTime < audio.duration) {
@@ -542,6 +628,7 @@ export const useAudio = () => {
 
       audio.addEventListener("loadedmetadata", onMetadata, { once: true });
       audio.addEventListener("canplay", onCanPlay, { once: true });
+      audio.addEventListener("loadeddata", onCanPlay, { once: true });
       audio.addEventListener("error", onErr, { once: true });
       signal?.addEventListener("abort", onAbort, { once: true });
 
@@ -566,6 +653,12 @@ export const useAudio = () => {
         status: "failed",
         message: "Stream unavailable. Tap Retry to try again.",
         attempts: recoveryAttemptsRef.current,
+      });
+      state.setPlaybackStatus?.({
+        isPlaying: false,
+        desiredPlaying: false,
+        playbackState: "error",
+        playbackError: "Stream unavailable. Tap Retry to try again.",
       });
       if (state.autoSkipOnFailure === true) {
         state.skipFailedTrack?.();
@@ -650,21 +743,73 @@ export const useAudio = () => {
           return false;
         }
 
-        await loadSourceWithSeek(audio, playbackUrl, pendingRecoveryTimeRef.current || 0, controller.signal);
+        let targetDeck = originalAudioRef.current || audio;
+        let loadOutcome = await loadSourceWithSeek(
+          targetDeck,
+          playbackUrl,
+          pendingRecoveryTimeRef.current || 0,
+          controller.signal,
+        );
+
+        if (
+          !loadOutcome.ok
+          && !controller.signal.aborted
+          && !playbackUrl.startsWith("blob:")
+          && !playbackUrl.startsWith("data:")
+          && nativeFallbackAudioRef.current
+        ) {
+          const fallbackDeck = nativeFallbackAudioRef.current;
+          loadOutcome = await loadSourceWithSeek(
+            fallbackDeck,
+            playbackUrl,
+            pendingRecoveryTimeRef.current || 0,
+            controller.signal,
+          );
+          if (loadOutcome.ok) {
+            targetDeck = fallbackDeck;
+          } else {
+            resetDeckElement(fallbackDeck);
+          }
+        }
 
         if (controller.signal.aborted || musicStore.getState().currentSong?.id !== song.id) {
           return false;
         }
 
-        if (!audio.error && audio.readyState >= 2) {
+        if (loadOutcome.ok && !targetDeck.error && targetDeck.readyState >= 2) {
           pendingRecoveryTimeRef.current = null;
-          connectAudioSources();
+          activeDeckRef.current = targetDeck;
+          audioRef.current = targetDeck;
+          if (targetDeck !== nativeFallbackAudioRef.current) {
+            connectAudioSources();
+          } else {
+            setIsUsingWebAudio(false);
+          }
           applyActiveTempoToDecks();
-          if (musicStore.getState().isPlaying) {
+          syncTempoOnAllDecks();
+          setVolumeOnDecks(musicStore.getState().volume, musicStore.getState().isMuted);
+          if (musicStore.getState().desiredPlaying || musicStore.getState().isPlaying) {
             try {
-              await audio.play();
-            } catch {
-              // Playback may still require user gesture on mobile.
+              await targetDeck.play();
+              musicStore.getState().setPlaybackStatus?.({
+                isPlaying: true,
+                playbackState: "playing",
+                playbackError: "",
+              });
+            } catch (playErr) {
+              logPlaybackDiagnostic("recovery_play_rejected", {
+                song,
+                audio: targetDeck,
+                rejectionReason: `${playErr?.name || "Error"}: ${playErr?.message || ""}`,
+              }, "warn");
+              musicStore.getState().setPlaybackStatus?.({
+                isPlaying: false,
+                desiredPlaying: false,
+                playbackState: playErr?.name === "NotAllowedError" ? "paused" : "error",
+                playbackError: playErr?.name === "NotAllowedError"
+                  ? "Playback blocked by browser. Tap Play to continue."
+                  : (playErr?.message || "Playback recovery failed."),
+              });
             }
           }
           updateStallState({
@@ -676,11 +821,28 @@ export const useAudio = () => {
         }
       }
 
+      const isOfflineNow = typeof navigator !== "undefined" && navigator.onLine === false;
+      const errMessage = isOfflineNow
+        ? "Offline: track is not downloaded for offline playback."
+        : "All stream sources failed. Tap Retry to try again.";
       pendingRecoveryTimeRef.current = null;
+      logPlaybackDiagnostic(isOfflineNow ? "offline_track_unavailable" : "all_sources_failed", {
+        song,
+        audio: activeDeckRef.current || audio,
+        audioContextState: audioContextRef.current?.state || "",
+        playbackState: "error",
+        rejectionReason: isOfflineNow ? "Stream failed while device offline" : "All candidate streams failed",
+      }, "error");
       updateStallState({
         status: "failed",
-        message: "All stream sources failed. Tap Retry to try again.",
+        message: errMessage,
         attempts: recoveryAttemptsRef.current,
+      });
+      musicStore.getState().setPlaybackStatus?.({
+        isPlaying: false,
+        desiredPlaying: false,
+        playbackState: "error",
+        playbackError: errMessage,
       });
       if (musicStore.getState().autoSkipOnFailure === true) {
         musicStore.getState().skipFailedTrack?.();
@@ -691,70 +853,206 @@ export const useAudio = () => {
     }
   }, [applyActiveTempoToDecks, clearStallTimer, connectAudioSources, loadSourceWithSeek, updateStallState]);
 
-  const setAudioSource = React.useCallback(async (source) => {
-    const audio = activeDeckRef.current || audioRef.current;
+  const setAudioSource = React.useCallback((source, savedTime = 0) => {
     const song = typeof source === "string" ? { url: source } : source;
-    const nextUrl = secureUrl(song?.url);
-    if (!audio || !nextUrl) return;
+    const rawUrl = String(song?.url || "").trim();
+    const nextUrl = secureUrl(rawUrl);
+    const primary = originalAudioRef.current || audioRef.current;
+
+    if (!primary || !nextUrl || song?.playability === "unavailable" || song?.playability === "external") {
+      musicStore.getState().setPlaybackStatus?.({
+        isPlaying: false,
+        desiredPlaying: false,
+        playbackState: "error",
+        playbackError: song?.playability === "external"
+          ? "External provider playback cannot run inside NishuPlayer."
+          : "Track has no valid stream URL.",
+      });
+      logPlaybackDiagnostic("invalid_audio_source", {
+        song,
+        rejectionReason: "Missing or non-playable stream URL",
+        playbackState: "error",
+      }, "error");
+      return Promise.resolve(false);
+    }
 
     const requestId = ++sourceRequestIdRef.current;
-    setActiveOfflineTrackId(song?.id || null);
+    sourceAbortRef.current?.abort();
+    const controller = new AbortController();
+    sourceAbortRef.current = controller;
 
-    if (song?.id !== currentTrackIdRef.current) {
-      continuousPlaySecondsRef.current = 0;
-      lastTimeUpdateAtRef.current = 0;
-      prefetchedNextKeyRef.current = "";
-      prefetchAbortRef.current?.abort();
-      prefetchAbortRef.current = null;
-      resetRecoveryForNewTrack(song);
-    }
+    const loadTask = (async () => {
+      setActiveOfflineTrackId(song?.id || null);
 
-    let playbackUrl = nextUrl;
-    let offlineSourceUrl = "";
-
-    // Reuse prefetched/pinned Cache API audio immediately online AND offline.
-    if (song?.id && song?.url) {
-      try {
-        const cachedUrl = await getOfflineAudioObjectUrl(song.url, song.id);
-        if (cachedUrl) {
-          playbackUrl = cachedUrl;
-          offlineSourceUrl = song.url;
-        } else if (navigator.onLine === false) {
-          console.warn(`Track is not available offline: ${song.title || song.url}`);
-        }
-      } catch (error) {
-        console.warn("Could not resolve offline audio; using the network source:", error);
+      if (song?.id !== currentTrackIdRef.current) {
+        continuousPlaySecondsRef.current = 0;
+        lastTimeUpdateAtRef.current = 0;
+        prefetchedNextKeyRef.current = "";
+        prefetchAbortRef.current?.abort();
+        prefetchAbortRef.current = null;
+        resetRecoveryForNewTrack(song);
       }
-    }
 
-    if (requestId !== sourceRequestIdRef.current) return;
-    if (offlineSourceUrlRef.current && offlineSourceUrlRef.current !== offlineSourceUrl) {
-      releaseOfflineAudioObjectUrl(offlineSourceUrlRef.current);
-    }
-    offlineSourceUrlRef.current = offlineSourceUrl;
+      let playbackUrl = nextUrl;
+      let offlineSourceUrl = "";
 
-    if (audio.src === playbackUrl) {
-      applyActiveTempoToDecks();
-      return;
-    }
-    if (playbackUrl === nextUrl && audio.src === nextUrl) {
-      applyActiveTempoToDecks();
-      return;
-    }
+      if (song?.id && song?.url) {
+        try {
+          const cachedUrl = await getOfflineAudioObjectUrl(song.url, song.id);
+          if (cachedUrl) {
+            playbackUrl = cachedUrl;
+            offlineSourceUrl = song.url;
+          }
+        } catch (error) {
+          logPlaybackDiagnostic("offline_cache_lookup_error", {
+            song,
+            rejectionReason: error?.message || "Cache lookup failed",
+          }, "warn");
+        }
+      }
 
-    cancelCrossfade();
-    audio.src = playbackUrl;
-    audio.load();
-    applyActiveTempoToDecks();
-    connectAudioSources();
-    preloadNext();
-  }, [applyActiveTempoToDecks, cancelCrossfade, connectAudioSources, preloadNext, resetRecoveryForNewTrack]);
+      if (requestId !== sourceRequestIdRef.current || controller.signal.aborted) return false;
+
+      if (offlineSourceUrlRef.current && offlineSourceUrlRef.current !== offlineSourceUrl) {
+        releaseOfflineAudioObjectUrl(offlineSourceUrlRef.current);
+      }
+      offlineSourceUrlRef.current = offlineSourceUrl;
+
+      const activeDeck = activeDeckRef.current;
+      const alreadyLoadedSame = activeDeck
+        && !activeDeck.error
+        && activeDeck.readyState >= 2
+        && (activeDeck.src === playbackUrl || activeDeck.currentSrc === playbackUrl);
+
+      if (alreadyLoadedSame) {
+        if (savedTime > 0 && Number.isFinite(activeDeck.duration)) {
+          try {
+            activeDeck.currentTime = savedTime;
+          } catch {
+            // Ignore non-seekable live streams.
+          }
+        }
+        applyActiveTempoToDecks();
+        syncTempoOnAllDecks();
+        setVolumeOnDecks(musicStore.getState().volume, musicStore.getState().isMuted);
+        return true;
+      }
+
+      cancelCrossfade();
+      if (secondAudioRef.current && secondAudioRef.current !== activeDeck) {
+        resetDeckElement(secondAudioRef.current);
+      }
+      if (nativeFallbackAudioRef.current) {
+        resetDeckElement(nativeFallbackAudioRef.current);
+      }
+
+      activeDeckRef.current = primary;
+      audioRef.current = primary;
+      primary.pause();
+
+      isLoadingSourceRef.current = true;
+      try {
+        const primaryResult = await loadSourceWithSeek(primary, playbackUrl, savedTime, controller.signal);
+        if (requestId !== sourceRequestIdRef.current || controller.signal.aborted) return false;
+
+        if (primaryResult.ok) {
+          connectAudioSources();
+          applyActiveTempoToDecks();
+          syncTempoOnAllDecks();
+          setVolumeOnDecks(musicStore.getState().volume, musicStore.getState().isMuted);
+          preloadNext();
+          return true;
+        }
+
+        const primaryErrorCode = primaryResult.errorCode || primary.error?.code || null;
+        logPlaybackDiagnostic("primary_deck_load_failed", {
+          song,
+          audio: primary,
+          url: playbackUrl,
+          errorCode: primaryErrorCode,
+          corsMode: primary.crossOrigin || "none",
+          audioContextState: audioContextRef.current?.state || "",
+          cached: Boolean(offlineSourceUrl),
+        }, "warn");
+
+        const canTryNativeFallback = Boolean(nativeFallbackAudioRef.current)
+          && !offlineSourceUrl
+          && !playbackUrl.startsWith("blob:")
+          && !playbackUrl.startsWith("data:");
+
+        if (canTryNativeFallback) {
+          const fallbackDeck = nativeFallbackAudioRef.current;
+          isSwitchingFallbackRef.current = true;
+          try {
+            resetDeckElement(primary);
+            activeDeckRef.current = fallbackDeck;
+            audioRef.current = fallbackDeck;
+            setIsUsingWebAudio(false);
+
+            let fallbackResult = await loadSourceWithSeek(fallbackDeck, playbackUrl, savedTime, controller.signal);
+            if (!fallbackResult.ok && rawUrl && rawUrl !== playbackUrl && typeof window !== "undefined" && window.location?.protocol !== "https:") {
+              fallbackResult = await loadSourceWithSeek(fallbackDeck, rawUrl, savedTime, controller.signal);
+            }
+            if (requestId !== sourceRequestIdRef.current || controller.signal.aborted) return false;
+
+            if (fallbackResult.ok) {
+              logPlaybackDiagnostic("native_fallback_ready", {
+                song,
+                audio: fallbackDeck,
+                url: fallbackDeck.currentSrc || playbackUrl,
+                corsMode: "none",
+              }, "info");
+              syncTempoOnAllDecks();
+              setVolumeOnDecks(musicStore.getState().volume, musicStore.getState().isMuted);
+              preloadNext();
+              return true;
+            }
+
+            logPlaybackDiagnostic("native_fallback_failed", {
+              song,
+              audio: fallbackDeck,
+              url: playbackUrl,
+              errorCode: fallbackResult.errorCode || fallbackDeck.error?.code || null,
+              corsMode: "none",
+            }, "error");
+            resetDeckElement(fallbackDeck);
+            activeDeckRef.current = primary;
+            audioRef.current = primary;
+          } finally {
+            isSwitchingFallbackRef.current = false;
+          }
+        }
+      } finally {
+        isLoadingSourceRef.current = false;
+      }
+
+      if (requestId !== sourceRequestIdRef.current || controller.signal.aborted) return false;
+
+      // Try alternative provider streams via Meld before failing.
+      const recovered = await attemptStallRecovery("media_error");
+      return recovered;
+    })();
+
+    activeLoadPromiseRef.current = loadTask;
+    return loadTask;
+  }, [
+    applyActiveTempoToDecks,
+    attemptStallRecovery,
+    cancelCrossfade,
+    connectAudioSources,
+    loadSourceWithSeek,
+    preloadNext,
+    resetDeckElement,
+    resetRecoveryForNewTrack,
+    setVolumeOnDecks,
+    syncTempoOnAllDecks,
+    updateStallState,
+  ]);
 
   const retryCurrentTrack = React.useCallback(async () => {
     const state = musicStore.getState();
     const song = state.currentSong;
-    const audio = activeDeckRef.current || audioRef.current;
-    if (!song?.url || !audio) return false;
+    if (!song?.url) return false;
 
     clearStallTimer();
     recoveryAbortRef.current?.abort();
@@ -764,46 +1062,50 @@ export const useAudio = () => {
     recoveryAttemptsRef.current = 0;
     attemptedUrlsRef.current.clear();
 
-    const savedTime = Number.isFinite(audio.currentTime) && audio.currentTime > 0
-      ? audio.currentTime
+    const activeDeck = activeDeckRef.current || audioRef.current;
+    const savedTime = activeDeck && Number.isFinite(activeDeck.currentTime) && activeDeck.currentTime > 0
+      ? activeDeck.currentTime
       : 0;
     pendingRecoveryTimeRef.current = savedTime;
 
+    state.setPlaybackStatus?.({
+      desiredPlaying: true,
+      playbackState: "loading",
+      playbackError: "",
+    });
     updateStallState({
       status: "recovering",
       message: "Retrying stream...",
       attempts: 0,
     });
 
-    let playbackUrl = secureUrl(song.url);
-    if (song.id) {
-      try {
-        const cachedUrl = await getOfflineAudioObjectUrl(song.url, song.id);
-        if (cachedUrl) playbackUrl = cachedUrl;
-      } catch {
-        // Fall back to direct URL.
-      }
-    }
-    attemptedUrlsRef.current.add(secureUrl(song.url));
-
-    await loadSourceWithSeek(audio, playbackUrl, savedTime, controller.signal);
+    if (activeDeck) resetDeckElement(activeDeck);
+    const loaded = await setAudioSource(song, savedTime);
     if (controller.signal.aborted) return false;
 
-    if (!audio.error && audio.readyState >= 2) {
+    const currentDeck = activeDeckRef.current || audioRef.current;
+    if (loaded && currentDeck && !currentDeck.error && currentDeck.readyState >= 2) {
       pendingRecoveryTimeRef.current = null;
-      connectAudioSources();
-      applyActiveTempoToDecks();
       try {
-        await audio.play();
+        await currentDeck.play();
         updateStallState(IDLE_STALL_STATE);
+        musicStore.getState().setPlaybackStatus?.({
+          isPlaying: true,
+          playbackState: "playing",
+          playbackError: "",
+        });
         return true;
-      } catch {
-        // Fall through to alternative recovery if play fails.
+      } catch (playError) {
+        logPlaybackDiagnostic("retry_play_rejected", {
+          song,
+          audio: currentDeck,
+          rejectionReason: `${playError?.name || "Error"}: ${playError?.message || ""}`,
+        }, "warn");
       }
     }
 
     return attemptStallRecovery("manual_retry");
-  }, [applyActiveTempoToDecks, attemptStallRecovery, clearStallTimer, connectAudioSources, loadSourceWithSeek, updateStallState]);
+  }, [attemptStallRecovery, clearStallTimer, resetDeckElement, setAudioSource, updateStallState]);
 
   const resumeAudioContext = React.useCallback(async () => {
     if (!audioContextRef.current) return false;
@@ -820,68 +1122,155 @@ export const useAudio = () => {
   }, [connectAudioSources]);
 
   const play = React.useCallback(async () => {
-    const audio = activeDeckRef.current || audioRef.current;
+    await activeLoadPromiseRef.current?.catch(() => false);
+    const state = musicStore.getState();
+    const song = state.currentSong;
+    let audio = activeDeckRef.current || audioRef.current;
+
     if (!audio) return false;
-    if (isMobile && !userInteracted) {
-      setIsMobileAudioBlocked(true);
+
+    if ((!audio.currentSrc && !audio.getAttribute("src")) && song?.url) {
+      const ok = await setAudioSource(song);
+      if (!ok) return false;
+      audio = activeDeckRef.current || audioRef.current;
+    }
+
+    if (!audio || audio.error || (!audio.currentSrc && !audio.getAttribute("src"))) {
+      state.setPlaybackStatus?.({
+        isPlaying: false,
+        desiredPlaying: false,
+        playbackState: "error",
+        playbackError: state.playbackError || "No playable audio source is loaded.",
+      });
       return false;
     }
-    await initializeWebAudio();
-    if (audioContextRef.current) {
-      const resumed = audioContextRef.current.state === "running" || await resumeAudioContext();
-      if (resumed) connectAudioSources();
+
+    const isNativeFallback = Boolean(nativeFallbackAudioRef.current && audio === nativeFallbackAudioRef.current);
+    if (!isNativeFallback) {
+      await initializeWebAudio();
+      if (audioContextRef.current) {
+        const resumed = audioContextRef.current.state === "running" || await resumeAudioContext();
+        if (resumed) connectAudioSources();
+      }
     }
+
     applyActiveTempoToDecks();
-    if (audio.readyState < 2) {
+    syncTempoOnAllDecks();
+    setVolumeOnDecks(state.volume, state.isMuted);
+
+    if (audio.readyState < 2 && !audio.error) {
       await Promise.race([
         new Promise((resolve) => audio.addEventListener("canplay", resolve, { once: true })),
-        new Promise((resolve) => window.setTimeout(resolve, 5000)),
+        new Promise((resolve) => audio.addEventListener("error", resolve, { once: true })),
+        new Promise((resolve) => window.setTimeout(resolve, 6000)),
       ]);
     }
-    try {
-      if (audio.paused || audio.ended) await audio.play();
-      setIsMobileAudioBlocked(false);
-      return true;
-    } catch (error) {
-      if (error.name === "NotAllowedError" && isMobile) setIsMobileAudioBlocked(true);
-      console.warn("Audio playback failed:", error);
+
+    if (audio.error) {
+      logPlaybackDiagnostic("play_aborted_media_error", {
+        song,
+        audio,
+        audioContextState: audioContextRef.current?.state || "",
+        playbackState: "error",
+      }, "error");
+      state.setPlaybackStatus?.({
+        isPlaying: false,
+        playbackState: "error",
+        playbackError: "Stream failed to load or decode.",
+      });
       return false;
     }
-  }, [applyActiveTempoToDecks, isMobile, userInteracted, initializeWebAudio, resumeAudioContext, connectAudioSources]);
+
+    if (!musicStore.getState().desiredPlaying && musicStore.getState().currentSong?.id === song?.id) {
+      return false;
+    }
+
+    try {
+      if (audio.paused || audio.ended) {
+        await audio.play();
+      }
+      setIsMobileAudioBlocked(false);
+      state.setPlaybackStatus?.({
+        isPlaying: !audio.paused,
+        playbackState: audio.paused ? "paused" : "playing",
+        playbackError: "",
+      });
+      logPlaybackDiagnostic("playback_started", {
+        song,
+        audio,
+        audioContextState: audioContextRef.current?.state || "",
+        corsMode: audio.crossOrigin || "none",
+        playbackState: "playing",
+      }, "info");
+      return !audio.paused;
+    } catch (error) {
+      const reason = `${error?.name || "PlaybackError"}: ${error?.message || "Unknown failure"}`;
+      logPlaybackDiagnostic("play_rejected", {
+        song,
+        audio,
+        rejectionReason: reason,
+        audioContextState: audioContextRef.current?.state || "",
+        corsMode: audio.crossOrigin || "none",
+        playbackState: error?.name === "NotAllowedError" ? "paused" : "error",
+      }, "warn");
+
+      if (error?.name === "AbortError") {
+        // Interrupted by a newer source load; let the active load proceed cleanly.
+        return false;
+      }
+
+      if (error?.name === "NotAllowedError") {
+        if (isMobile) setIsMobileAudioBlocked(true);
+        state.setPlaybackStatus?.({
+          isPlaying: false,
+          desiredPlaying: false,
+          playbackState: "paused",
+          playbackError: "Playback blocked by browser autoplay policy. Tap Play to start.",
+        });
+        return false;
+      }
+
+      state.setPlaybackStatus?.({
+        isPlaying: false,
+        desiredPlaying: false,
+        playbackState: "error",
+        playbackError: error?.message || "Audio playback failed.",
+      });
+      return false;
+    }
+  }, [
+    applyActiveTempoToDecks,
+    connectAudioSources,
+    initializeWebAudio,
+    isMobile,
+    resumeAudioContext,
+    setAudioSource,
+    setVolumeOnDecks,
+    syncTempoOnAllDecks,
+  ]);
+
+  const loadAndPlay = React.useCallback(async (song, { shouldPlay = true, savedTime = 0 } = {}) => {
+    const loaded = await setAudioSource(song, savedTime);
+    if (!loaded) return false;
+    if (!shouldPlay || !musicStore.getState().desiredPlaying) return true;
+    return play();
+  }, [play, setAudioSource]);
 
   const pause = React.useCallback(() => {
     clearStallTimer();
     lastTimeUpdateAtRef.current = 0;
     cancelCrossfade();
-    [audioRef.current, secondAudioRef.current].forEach((audio) => audio?.pause());
+    [originalAudioRef.current, secondAudioRef.current, nativeFallbackAudioRef.current].forEach((audio) => audio?.pause());
+    const current = musicStore.getState();
+    current.setPlaybackStatus?.({
+      isPlaying: false,
+      playbackState: current.currentSong ? "paused" : "idle",
+    });
   }, [cancelCrossfade, clearStallTimer]);
 
   const setVolume = React.useCallback((volume) => {
-    const isMuted = Boolean(musicStore.getState().isMuted);
-    const clampedVolume = isMuted ? 0 : Math.max(0, Math.min(1, Number(volume) || 0));
-    if (gainNodeRef.current && audioContextRef.current) {
-      gainNodeRef.current.gain.setTargetAtTime(
-        clampedVolume * MAKEUP_GAIN_FACTOR,
-        audioContextRef.current.currentTime,
-        0.025,
-      );
-      [audioRef.current, secondAudioRef.current].forEach((audio) => {
-        if (audio) audio.volume = 1;
-      });
-    } else {
-      const transition = crossfadeRef.current;
-      if (transition) {
-        const progress = Math.min(1, (performance.now() - transition.startedAt) / transition.duration);
-        const { outgoing: outgoingLevel, incoming: incomingLevel } = getCrossfadeLevels(progress, transition.style);
-        transition.outgoing.volume = clampedVolume * outgoingLevel;
-        transition.incoming.volume = clampedVolume * incomingLevel;
-      } else {
-        [audioRef.current, secondAudioRef.current].forEach((audio) => {
-          if (audio) audio.volume = clampedVolume;
-        });
-      }
-    }
-  }, []);
+    setVolumeOnDecks(volume, musicStore.getState().isMuted);
+  }, [setVolumeOnDecks]);
 
   const seek = React.useCallback((position) => {
     const audio = activeDeckRef.current || audioRef.current;
@@ -924,7 +1313,7 @@ export const useAudio = () => {
     } catch {
       // Ignore storage write errors.
     }
-    [originalAudioRef.current, secondAudioRef.current].forEach((audio) => {
+    [originalAudioRef.current, secondAudioRef.current, nativeFallbackAudioRef.current].forEach((audio) => {
       applyPlaybackTempoToAudio(audio, preset, preset.rate);
     });
     musicStore.getState().setPlaybackRate?.(preset.rate);
@@ -945,9 +1334,12 @@ export const useAudio = () => {
     const secondary = new Audio();
     secondary.preload = "auto";
     secondary.crossOrigin = "anonymous";
+    const nativeFallback = new Audio();
+    nativeFallback.preload = "auto";
     audioRef.current = primary;
     originalAudioRef.current = primary;
     secondAudioRef.current = secondary;
+    nativeFallbackAudioRef.current = nativeFallback;
     activeDeckRef.current = primary;
 
     const initialPreset = TEMPO_PRESETS[tempoPresetRef.current] || TEMPO_PRESETS.original;
@@ -955,6 +1347,8 @@ export const useAudio = () => {
       musicStore.getState().setPlaybackRate?.(initialPreset.rate);
     }
     applyActiveTempoToDecks(initialPreset);
+    syncTempoOnAllDecks(initialPreset);
+    setVolumeOnDecks(musicStore.getState().volume, musicStore.getState().isMuted);
 
     const maybeTriggerNextPrefetch = (audio) => {
       const state = musicStore.getState();
@@ -1008,10 +1402,23 @@ export const useAudio = () => {
       }, STALL_BUFFER_TIMEOUT_MS);
     };
 
+    const handleDeckLoadStart = (event) => {
+      const audio = event.currentTarget;
+      if (audio !== activeDeckRef.current) return;
+      const state = musicStore.getState();
+      if (state.desiredPlaying) {
+        state.setPlaybackStatus?.({ playbackState: "loading", playbackError: "" });
+      }
+    };
+
     const handleDeckWaiting = (event) => {
       const audio = event.currentTarget;
       if (audio !== activeDeckRef.current) return;
       lastTimeUpdateAtRef.current = 0;
+      const state = musicStore.getState();
+      if (!audio.paused && (state.desiredPlaying || state.isPlaying)) {
+        state.setPlaybackStatus?.({ playbackState: "buffering" });
+      }
       scheduleStallTimeout(audio);
     };
 
@@ -1019,6 +1426,12 @@ export const useAudio = () => {
       const audio = event.currentTarget;
       if (audio !== activeDeckRef.current) return;
       clearStallTimer();
+      setIsMobileAudioBlocked(false);
+      musicStore.getState().setPlaybackStatus?.({
+        isPlaying: true,
+        playbackState: "playing",
+        playbackError: "",
+      });
       if (!recoveryLockRef.current && stallStatusRef.current !== "idle") {
         updateStallState({
           status: "idle",
@@ -1032,6 +1445,10 @@ export const useAudio = () => {
       const audio = event.currentTarget;
       if (audio !== activeDeckRef.current) return;
       clearStallTimer();
+      const state = musicStore.getState();
+      if (audio.paused && !state.desiredPlaying && state.playbackState === "loading") {
+        state.setPlaybackStatus?.({ playbackState: "paused" });
+      }
       if (!recoveryLockRef.current && (stallStatusRef.current === "buffering" || stallStatusRef.current === "recovering")) {
         updateStallState({
           status: "idle",
@@ -1046,11 +1463,31 @@ export const useAudio = () => {
       if (audio !== activeDeckRef.current) return;
       clearStallTimer();
       lastTimeUpdateAtRef.current = 0;
+      if (!audio.ended && !isLoadingSourceRef.current) {
+        const state = musicStore.getState();
+        state.setPlaybackStatus?.({
+          isPlaying: false,
+          playbackState: state.playbackState === "error" ? "error" : "paused",
+        });
+      }
+    };
+
+    const handleDeckEnded = (event) => {
+      const audio = event.currentTarget;
+      if (audio !== activeDeckRef.current) return;
+      clearStallTimer();
+      musicStore.getState().playNext?.();
     };
 
     const handleDeckTimeUpdate = (event) => {
       const audio = event.currentTarget;
       if (audio !== activeDeckRef.current) return;
+      if (Number.isFinite(audio.duration) && audio.duration > 0) {
+        const nextProgress = Math.min(1, Math.max(0, audio.currentTime / audio.duration));
+        if (Number.isFinite(nextProgress)) {
+          musicStore.getState().setProgress?.(nextProgress);
+        }
+      }
       if (!audio.paused && audio.currentTime !== lastProgressTimeRef.current) {
         lastProgressTimeRef.current = audio.currentTime;
         clearStallTimer();
@@ -1088,19 +1525,29 @@ export const useAudio = () => {
       relayProgress();
       checkCrossfade();
     };
-    const handleSecondaryEnded = () => {
-      if (activeDeckRef.current === secondary) musicStore.getState().playNext();
-    };
     const handleDeckError = (event) => {
       const audio = event.currentTarget;
+      const hasSrc = Boolean(audio.currentSrc || audio.getAttribute("src"));
+      if (!hasSrc) {
+        event.stopImmediatePropagation();
+        return;
+      }
       if (audio === activeDeckRef.current) {
-        if (!musicStore.getState().currentSong) return;
-        // Intercept active deck error when not already recovering so Smart Stall Recovery
-        // tries alternative streams; allow bubble error listeners during active recovery loads.
-        if (!recoveryLockRef.current) {
-          event.stopImmediatePropagation();
-          attemptStallRecovery("media_error");
+        const state = musicStore.getState();
+        if (!state.currentSong) return;
+        logPlaybackDiagnostic("deck_media_error", {
+          song: state.currentSong,
+          audio,
+          corsMode: audio.crossOrigin || "none",
+          audioContextState: audioContextRef.current?.state || "",
+          playbackState: state.playbackState,
+        }, "error");
+        if (isLoadingSourceRef.current || isSwitchingFallbackRef.current || recoveryLockRef.current) {
+          return;
         }
+        state.setPlaybackStatus?.({ isPlaying: false });
+        event.stopImmediatePropagation();
+        attemptStallRecovery("media_error");
         return;
       }
       if (crossfadeRef.current?.incoming === audio) cancelCrossfade();
@@ -1109,16 +1556,18 @@ export const useAudio = () => {
 
     secondary.addEventListener("timeupdate", relayAndCheck);
     primary.addEventListener("timeupdate", checkCrossfade);
-    secondary.addEventListener("ended", handleSecondaryEnded);
     primary.addEventListener("error", handleDeckError, true);
     secondary.addEventListener("error", handleDeckError, true);
+    nativeFallback.addEventListener("error", handleDeckError, true);
 
-    [primary, secondary].forEach((deck) => {
+    [primary, secondary, nativeFallback].forEach((deck) => {
+      deck.addEventListener("loadstart", handleDeckLoadStart);
       deck.addEventListener("waiting", handleDeckWaiting);
       deck.addEventListener("stalled", handleDeckWaiting);
       deck.addEventListener("playing", handleDeckPlaying);
       deck.addEventListener("canplay", handleDeckCanPlay);
       deck.addEventListener("pause", handleDeckPause);
+      deck.addEventListener("ended", handleDeckEnded);
       deck.addEventListener("timeupdate", handleDeckTimeUpdate);
     });
 
@@ -1144,9 +1593,12 @@ export const useAudio = () => {
         && state.currentSong?.id !== crossfadeRef.current.nextSong?.id) {
         cancelCrossfade();
       }
+      if (state.volume !== previousState.volume || state.isMuted !== previousState.isMuted) {
+        setVolumeOnDecks(state.volume, state.isMuted);
+      }
       if (state.playbackRate !== previousState.playbackRate) {
         const preset = TEMPO_PRESETS[tempoPresetRef.current] || TEMPO_PRESETS.original;
-        [originalAudioRef.current, secondAudioRef.current].forEach((audio) => {
+        [originalAudioRef.current, secondAudioRef.current, nativeFallbackAudioRef.current].forEach((audio) => {
           applyPlaybackTempoToAudio(audio, preset, state.playbackRate);
         });
       }
@@ -1169,6 +1621,8 @@ export const useAudio = () => {
     return () => {
       unsubscribe();
       clearStallTimer();
+      sourceAbortRef.current?.abort();
+      sourceAbortRef.current = null;
       prefetchAbortRef.current?.abort();
       prefetchAbortRef.current = null;
       recoveryAbortRef.current?.abort();
@@ -1178,15 +1632,17 @@ export const useAudio = () => {
 
       secondary.removeEventListener("timeupdate", relayAndCheck);
       primary.removeEventListener("timeupdate", checkCrossfade);
-      secondary.removeEventListener("ended", handleSecondaryEnded);
       primary.removeEventListener("error", handleDeckError, true);
       secondary.removeEventListener("error", handleDeckError, true);
-      [primary, secondary].forEach((deck) => {
+      nativeFallback.removeEventListener("error", handleDeckError, true);
+      [primary, secondary, nativeFallback].forEach((deck) => {
+        deck.removeEventListener("loadstart", handleDeckLoadStart);
         deck.removeEventListener("waiting", handleDeckWaiting);
         deck.removeEventListener("stalled", handleDeckWaiting);
         deck.removeEventListener("playing", handleDeckPlaying);
         deck.removeEventListener("canplay", handleDeckCanPlay);
         deck.removeEventListener("pause", handleDeckPause);
+        deck.removeEventListener("ended", handleDeckEnded);
         deck.removeEventListener("timeupdate", handleDeckTimeUpdate);
       });
 
@@ -1194,10 +1650,9 @@ export const useAudio = () => {
         document.removeEventListener(type, onUserInteraction);
       });
       cancelCrossfade();
-      primary.pause();
-      secondary.pause();
-      primary.src = "";
-      secondary.src = "";
+      resetDeckElement(primary);
+      resetDeckElement(secondary);
+      resetDeckElement(nativeFallback);
       if (offlineSourceUrlRef.current) {
         releaseOfflineAudioObjectUrl(offlineSourceUrlRef.current);
         offlineSourceUrlRef.current = "";
@@ -1207,6 +1662,7 @@ export const useAudio = () => {
       audioRef.current = null;
       originalAudioRef.current = null;
       secondAudioRef.current = null;
+      nativeFallbackAudioRef.current = null;
       activeDeckRef.current = null;
       sourceNodesRef.current = [];
       deckGainsRef.current = [];
@@ -1230,14 +1686,18 @@ export const useAudio = () => {
     initializeWebAudio,
     nextTrackForState,
     preloadNext,
+    resetDeckElement,
     resetRecoveryForNewTrack,
     resumeAudioContext,
+    setVolumeOnDecks,
+    syncTempoOnAllDecks,
     updateStallState,
   ]);
 
   return {
     audioRef,
     setAudioSource,
+    loadAndPlay,
     play,
     pause,
     setVolume,
