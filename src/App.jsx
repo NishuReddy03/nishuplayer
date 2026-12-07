@@ -446,7 +446,11 @@ const App = () => {
       Hindi: "hindi",
       Telugu: "telugu",
       Tamil: "tamil",
+      Kannada: "kannada",
+      Malayalam: "malayalam",
       Punjabi: "punjabi",
+      Electronic: "electronic",
+      "Hip-Hop": "hip-hop",
     }[filter];
 
     setLanguage(language || "all", activeNav);
@@ -460,6 +464,8 @@ const App = () => {
       hindi: "Hindi",
       telugu: "Telugu",
       tamil: "Tamil",
+      kannada: "Kannada",
+      malayalam: "Malayalam",
       punjabi: "Punjabi",
       electronic: "Electronic",
       "hip-hop": "Hip-Hop",

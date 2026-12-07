@@ -353,8 +353,10 @@ async function run() {
       innerWidth: window.innerWidth,
     }));
     assert.ok(desktopOverflow.scrollWidth <= desktopOverflow.innerWidth, `Desktop overflow: ${JSON.stringify(desktopOverflow)}`);
+    const desktopChipBox = await page.locator('.filter-chip-row .filter-chip:has-text("Telugu")').boundingBox();
+    assert.ok(desktopChipBox && desktopChipBox.width > 20 && desktopChipBox.height > 20, `Language chip missing on desktop: ${JSON.stringify(desktopChipBox)}`);
     await page.screenshot({ path: path.join(ARTIFACT_DIR, "desktop-home.png") });
-    results.push({ test: "Desktop startup & responsive layout", status: "PASS", details: desktopOverflow });
+    results.push({ test: "Desktop startup & responsive layout + language chips", status: "PASS", details: { desktopOverflow, desktopChipBox } });
 
     // 2. Search Telugu & check Jamendo circuit breaker + Audius + iTunes preview badges
     await page.fill(".search-input", "telugu");
@@ -567,8 +569,19 @@ async function run() {
       innerWidth: window.innerWidth,
     }));
     assert.ok(mobileOverflow.scrollWidth <= mobileOverflow.innerWidth, `Mobile overflow: ${JSON.stringify(mobileOverflow)}`);
+    const mobileLangCheck = await page.evaluate(() => {
+      const chip = Array.from(document.querySelectorAll(".filter-chip-row .filter-chip")).find((el) => el.textContent?.trim() === "Hindi");
+      if (!chip) return null;
+      const rect = chip.getBoundingClientRect();
+      const topEl = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      return {
+        rect: { top: rect.top, bottom: rect.bottom, width: rect.width, height: rect.height },
+        clickable: chip === topEl || chip.contains(topEl),
+      };
+    });
+    assert.ok(mobileLangCheck && mobileLangCheck.rect.height > 20 && mobileLangCheck.clickable, `Language filter chip hidden or covered on mobile: ${JSON.stringify(mobileLangCheck)}`);
     await page.screenshot({ path: path.join(ARTIFACT_DIR, "mobile-view.png") });
-    results.push({ test: "Mobile 390x844 zero overflow", status: "PASS", details: mobileOverflow });
+    results.push({ test: "Mobile 390x844 zero overflow & visible clickable language filter", status: "PASS", details: { mobileOverflow, mobileLangCheck } });
 
     // 11. Diagnostic security check: ensure zero URL query params / tokens leaked in diagnostic logs
     const diagnostics = await page.evaluate(() => globalThis.__NISHU_DIAGNOSTICS__ || []);

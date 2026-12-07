@@ -2827,7 +2827,7 @@ h3 {
       "topbar"
       "main";
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: 106px minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
   }
 
   .sidebar-area {
@@ -2837,13 +2837,14 @@ h3 {
   .topbar-area {
     position: sticky;
     top: 0;
+    z-index: 60;
     height: auto;
     min-height: 98px;
-    padding: 10px 16px 9px;
+    padding: 10px 14px 9px;
   }
 
   .topbar {
-    gap: 7px;
+    gap: 8px;
   }
 
   .topbar-main {
@@ -2860,12 +2861,18 @@ h3 {
   }
 
   .filter-chip-row {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    min-height: 36px;
     gap: 5px;
+    padding-bottom: 2px;
   }
 
   .filter-chip {
+    min-height: 32px;
     padding: 5px 11px;
-    font-size: 0.7rem;
+    font-size: 0.72rem;
   }
 
   .main-area {
@@ -5197,6 +5204,7 @@ button:active,
   align-items: center;
   justify-content: center;
   gap: 6px;
+  flex: 0 0 auto;
   width: auto !important;
   min-width: 42px;
   padding: 0 12px;

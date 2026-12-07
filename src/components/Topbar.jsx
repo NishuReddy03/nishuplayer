@@ -44,7 +44,7 @@ const SlidersIcon = ({ size = 18 }) => (
   </svg>
 );
 
-const FILTERS = ["All", "Hindi", "English", "Telugu", "Punjabi", "Tamil", "Electronic", "Hip-Hop"];
+const FILTERS = ["All", "Hindi", "English", "Telugu", "Tamil", "Kannada", "Malayalam", "Punjabi", "Electronic", "Hip-Hop"];
 
 const Topbar = ({
   theme,
@@ -65,6 +65,8 @@ const Topbar = ({
     Hindi: "hindi",
     Telugu: "telugu",
     Tamil: "tamil",
+    Kannada: "kannada",
+    Malayalam: "malayalam",
     Punjabi: "punjabi",
     Electronic: "electronic",
     "Hip-Hop": "hip-hop",
